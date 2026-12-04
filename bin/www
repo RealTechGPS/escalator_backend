@@ -1,0 +1,23 @@
+#!/usr/bin/env node
+
+const http = require('node:http');
+const app = require('../app');
+const env = require('../src/config/env');
+const prisma = require('../src/config/database');
+
+const server = http.createServer(app);
+
+const shutdown = async (signal) => {
+  console.log(`${signal} received. Closing HTTP server...`);
+  server.close(async () => {
+    await prisma.$disconnect();
+    process.exitCode = 0;
+  });
+};
+
+process.on('SIGINT', () => shutdown('SIGINT'));
+process.on('SIGTERM', () => shutdown('SIGTERM'));
+
+server.listen(env.port, () => {
+  console.log(`Backend server listening on port ${env.port} (${env.nodeEnv})`);
+});
