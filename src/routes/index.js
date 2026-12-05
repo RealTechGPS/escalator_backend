@@ -1,8 +1,35 @@
-const express = require('express');
-const healthRoutes = require('./common/health.routes');
+import { Router } from 'express';
+import { prisma } from '../config/prisma.js';
+import authRoutes from './auth.routes.js';
+import organizationRoutes from './organization.routes.js';
+import { adminRoutes, superAdminRoutes, userRoutes } from './user.routes.js';
 
-const router = express.Router();
+const router = Router();
 
-router.use('/health', healthRoutes);
+router.get('/health', async (req, res) => {
+  try {
+    await prisma.$queryRaw`SELECT 1`;
+    return res.status(200).json({
+      success: true,
+      data: {
+        status: 'ok',
+        database: 'up',
+        uptimeSeconds: Math.floor(process.uptime()),
+        timestamp: new Date().toISOString(),
+      },
+    });
+  } catch {
+    return res.status(503).json({
+      success: false,
+      message: 'Database unavailable.',
+    });
+  }
+});
 
-module.exports = router;
+router.use('/auth', authRoutes);
+router.use('/organizations', organizationRoutes);
+router.use('/super-admins', superAdminRoutes);
+router.use('/admins', adminRoutes);
+router.use('/users', userRoutes);
+
+export default router;

@@ -42,20 +42,20 @@ enum AccessType {
 //   ADMIN       -> only role USER whose orgId is in their AdminOrg list
 //   USER        -> cannot reset other people's passwords
 model User {
-  id           String     @id @default(uuid())
+  id           Int         @id @default(autoincrement())
   name         String
   username     String     @unique // unique across all orgs, store in lowercase
   password     String     // plain text, not hashed (project decision)
   role         Role
-  orgId        String?
+  orgId        Int?
   accessType   AccessType @default(SELECTED) // safe default: sees nothing
   isActive     Boolean    @default(true)
   lastLoginAt  DateTime?
 
   // Last reset or change. Reject login tokens issued before passwordChangedAt.
   passwordChangedAt   DateTime?
-  passwordChangedById String?
-  createdById  String?
+  passwordChangedById Int?
+  createdById  Int?
   createdAt    DateTime   @default(now())
   updatedAt    DateTime   @updatedAt
 
@@ -91,7 +91,7 @@ enum UnitStatus {
 
 // A client company. Never delete it: set isActive = false when it leaves.
 model Organization {
-  id        String   @id @default(uuid())
+  id        Int       @id @default(autoincrement())
   name      String
   isActive  Boolean  @default(true)
   createdAt DateTime @default(now())
@@ -106,8 +106,8 @@ model Organization {
 
 // A location of an organization, e.g. a mall or station
 model Place {
-  id        String   @id @default(uuid())
-  orgId     String   // do not move a place to another org
+  id        Int       @id @default(autoincrement())
+  orgId     Int   // do not move a place to another org
   name      String
   address   String?
   city      String?
@@ -125,8 +125,8 @@ model Place {
 
 // One lift or escalator. It stays even if its camera is replaced.
 model Unit {
-  id               String     @id @default(uuid())
-  placeId          String
+  id               Int         @id @default(autoincrement())
+  placeId          Int
   name             String     // e.g. "Lift 2"
   type             UnitType
   status           UnitStatus @default(UNKNOWN)
@@ -157,7 +157,7 @@ enum DeviceStatus {
 // A camera. It has no orgId on purpose: its current owner comes from the
 // active DeviceAssignment, so returning and reusing it keeps history safe.
 model Device {
-  id         String       @id @default(uuid())
+  id         Int           @id @default(autoincrement())
   serialNo   String       @unique // also used to identify MQTT messages
   name       String?
   status     DeviceStatus @default(IN_STOCK)
@@ -180,10 +180,10 @@ model Device {
 //   CREATE UNIQUE INDEX "one_active_assignment"
 //   ON "DeviceAssignment" ("deviceId") WHERE "returnedAt" IS NULL;
 model DeviceAssignment {
-  id           String    @id @default(uuid())
-  deviceId     String
-  unitId       String
-  orgId        String    // copy of the unit's org, for fast history queries
+  id           Int        @id @default(autoincrement())
+  deviceId     Int
+  unitId       Int
+  orgId        Int    // copy of the unit's org, for fast history queries
   assignedAt   DateTime  @default(now())
   returnedAt   DateTime?
   returnReason String?
@@ -203,8 +203,8 @@ model DeviceAssignment {
 
 // Organizations toggled on for an ADMIN
 model AdminOrg {
-  userId    String
-  orgId     String
+  userId    Int
+  orgId     Int
   createdAt DateTime @default(now())
 
   user User         @relation(fields: [userId], references: [id], onDelete: Cascade)
@@ -217,8 +217,8 @@ model AdminOrg {
 // USER can see every device in this place, including ones added later.
 // Backend must check the place belongs to the user's org.
 model PlaceAccess {
-  userId  String
-  placeId String
+  userId  Int
+  placeId Int
 
   user  User  @relation(fields: [userId], references: [id], onDelete: Cascade)
   place Place @relation(fields: [placeId], references: [id], onDelete: Cascade)
@@ -230,8 +230,8 @@ model PlaceAccess {
 // USER can see this single device.
 // Delete these rows when the device is returned.
 model DeviceAccess {
-  userId   String
-  deviceId String
+  userId   Int
+  deviceId Int
 
   user   User   @relation(fields: [userId], references: [id], onDelete: Cascade)
   device Device @relation(fields: [deviceId], references: [id], onDelete: Cascade)
@@ -265,12 +265,12 @@ enum AlertSeverity {
 // so old alerts stay with the old org after a device is moved.
 // Always filter alerts by orgId first, then by the user's access.
 model Alert {
-  id            String        @id @default(uuid())
+  id            Int            @id @default(autoincrement())
   externalId    String?       @unique // hardware event id, blocks duplicates
-  orgId         String
-  placeId       String
-  unitId        String
-  deviceId      String
+  orgId         Int
+  placeId       Int
+  unitId        Int
+  deviceId      Int
   type          AlertType
   severity      AlertSeverity @default(WARNING)
   description   String?
@@ -281,7 +281,7 @@ model Alert {
 
   // For the Acknowledge button (comes with the mobile app)
   acknowledgedAt   DateTime?
-  acknowledgedById String?
+  acknowledgedById Int?
 
   org            Organization @relation(fields: [orgId], references: [id])
   place          Place        @relation(fields: [placeId], references: [id])

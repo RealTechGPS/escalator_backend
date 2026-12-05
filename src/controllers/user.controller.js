@@ -1,0 +1,1191 @@
+import { Prisma } from '@prisma/client';
+import { prisma } from '../config/prisma.js';
+import {
+  checkAdminOrgAccess,
+  getAdminAssignedOrgIds,
+} from './organization.controller.js';
+
+const MAX_INT4 = 2147483647;
+const USERNAME_REGEX = /^[a-z0-9._-]+$/;
+
+const SUPER_ADMIN_SELECT = {
+  id: true,
+  name: true,
+  username: true,
+  role: true,
+  orgId: true,
+  isActive: true,
+  lastLoginAt: true,
+  createdAt: true,
+  updatedAt: true,
+};
+
+const ADMIN_SELECT = {
+  ...SUPER_ADMIN_SELECT,
+  adminOrgs: {
+    orderBy: { orgId: 'asc' },
+    select: {
+      org: {
+        select: {
+          id: true,
+          name: true,
+          isActive: true,
+        },
+      },
+    },
+  },
+};
+
+const USER_SELECT = {
+  ...SUPER_ADMIN_SELECT,
+  accessType: true,
+  org: {
+    select: {
+      id: true,
+      name: true,
+      isActive: true,
+    },
+  },
+};
+
+const formatAdmin = (admin) => ({
+  id: admin.id,
+  name: admin.name,
+  username: admin.username,
+  role: admin.role,
+  orgId: admin.orgId,
+  isActive: admin.isActive,
+  lastLoginAt: admin.lastLoginAt,
+  createdAt: admin.createdAt,
+  updatedAt: admin.updatedAt,
+  organizations: (admin.adminOrgs || []).map((entry) => entry.org),
+});
+
+const parsePositiveIntParam = (raw, max = MAX_INT4) => {
+  if (typeof raw !== 'string' || !/^\d+$/.test(raw)) {
+    return null;
+  }
+  const value = Number(raw);
+  if (!Number.isSafeInteger(value) || value < 1 || value > max) {
+    return null;
+  }
+  return value;
+};
+
+const parsePositiveIntValue = (raw, max = MAX_INT4) => {
+  if (typeof raw !== 'number' || !Number.isInteger(raw) || raw < 1 || raw > max) {
+    return null;
+  }
+  return raw;
+};
+
+const parsePlainObject = (body) =>
+  Boolean(body && typeof body === 'object' && !Array.isArray(body));
+
+const parseName = (raw) => {
+  if (typeof raw !== 'string') {
+    return { error: 'Name must be a string.' };
+  }
+  const trimmed = raw.trim();
+  if (trimmed.length < 2 || trimmed.length > 100) {
+    return { error: 'Name must be between 2 and 100 characters.' };
+  }
+  return { value: trimmed };
+};
+
+const parseUsername = (raw) => {
+  if (typeof raw !== 'string') {
+    return { error: 'Username must be a string.' };
+  }
+  const normalized = raw.trim().toLowerCase();
+  if (normalized.length < 3 || normalized.length > 30 || !USERNAME_REGEX.test(normalized)) {
+    return {
+      error: 'Username must be 3 to 30 characters using only letters, numbers, ., _, or -.',
+    };
+  }
+  return { value: normalized };
+};
+
+// Do not trim passwords; project stores exact string between 6 and 64 characters.
+const parsePassword = (raw) => {
+  if (typeof raw !== 'string' || raw.length < 6 || raw.length > 64) {
+    return { error: 'Password must be a string between 6 and 64 characters.' };
+  }
+  return { value: raw };
+};
+
+const parseAccessType = (raw, required = false) => {
+  if (raw === undefined) {
+    return required ? { error: 'accessType is required.' } : { value: 'SELECTED' };
+  }
+  if (raw !== 'ALL' && raw !== 'SELECTED') {
+    return { error: 'accessType must be ALL or SELECTED.' };
+  }
+  return { value: raw };
+};
+
+const parseOrgIds = (raw, { allowEmpty }) => {
+  if (!Array.isArray(raw)) {
+    return { error: 'orgIds must be an array of organization IDs.' };
+  }
+  const unique = [];
+  const seen = new Set();
+
+  for (const item of raw) {
+    const id = parsePositiveIntValue(item);
+    if (!id) {
+      return { error: 'Each organization ID in orgIds must be a positive integer.' };
+    }
+    if (!seen.has(id)) {
+      seen.add(id);
+      unique.push(id);
+    }
+  }
+
+  if (!allowEmpty && unique.length === 0) {
+    return { error: 'At least one organization ID is required.' };
+  }
+
+  return { value: unique };
+};
+
+const escapeLikePattern = (value) => value.replace(/[\\%_]/g, '\\$&');
+
+const parseListQuery = (query, { allowOrgId = false } = {}) => {
+  const page = query.page === undefined ? 1 : parsePositiveIntParam(query.page);
+  if (!page) {
+    return { error: 'Invalid page query parameter.' };
+  }
+
+  const limit = query.limit === undefined ? 10 : parsePositiveIntParam(query.limit, 100);
+  if (!limit) {
+    return { error: 'Invalid limit query parameter (must be 1 to 100).' };
+  }
+
+  const status = query.status === undefined ? 'all' : query.status;
+  if (typeof status !== 'string' || !['active', 'inactive', 'all'].includes(status)) {
+    return { error: 'Invalid status query parameter (active, inactive, or all).' };
+  }
+
+  if (query.search !== undefined && typeof query.search !== 'string') {
+    return { error: 'Invalid search query parameter.' };
+  }
+  const search = typeof query.search === 'string' ? query.search.trim() : '';
+
+  let orgId = null;
+  if (allowOrgId && query.orgId !== undefined) {
+    orgId = parsePositiveIntParam(query.orgId);
+    if (!orgId) {
+      return { error: 'Invalid orgId query parameter.' };
+    }
+  }
+
+  return { page, limit, status, search, orgId };
+};
+
+const buildUserListWhere = ({ role, status, search }) => {
+  const where = { role };
+
+  if (status === 'active') {
+    where.isActive = true;
+  } else if (status === 'inactive') {
+    where.isActive = false;
+  }
+
+  if (search.length > 0) {
+    const escaped = escapeLikePattern(search);
+    where.OR = [
+      { name: { contains: escaped, mode: 'insensitive' } },
+      { username: { contains: escaped, mode: 'insensitive' } },
+    ];
+  }
+
+  return where;
+};
+
+const isUniqueViolation = (err) => err?.code === 'P2002';
+
+const isSerializationConflict = (err) =>
+  err?.code === 'P2034' ||
+  err?.cause?.code === '40001' ||
+  (typeof err?.message === 'string' && err.message.includes('40001'));
+
+const ensureUsernameAvailable = async (username, excludeId = null) => {
+  const existing = await prisma.user.findUnique({
+    where: { username },
+    select: { id: true },
+  });
+  return !existing || (excludeId !== null && existing.id === excludeId);
+};
+
+// =====================================================================
+// Super Admin Management (SUPER_ADMIN only)
+// =====================================================================
+
+export const listSuperAdmins = async (req, res, next) => {
+  try {
+    const parsed = parseListQuery(req.query);
+    if (parsed.error) {
+      return res.status(400).json({ success: false, message: parsed.error });
+    }
+
+    const where = buildUserListWhere({
+      role: 'SUPER_ADMIN',
+      status: parsed.status,
+      search: parsed.search,
+    });
+
+    const [items, total] = await Promise.all([
+      prisma.user.findMany({
+        where,
+        orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+        skip: (parsed.page - 1) * parsed.limit,
+        take: parsed.limit,
+        select: SUPER_ADMIN_SELECT,
+      }),
+      prisma.user.count({ where }),
+    ]);
+
+    return res.status(200).json({
+      success: true,
+      data: {
+        items,
+        pagination: {
+          page: parsed.page,
+          limit: parsed.limit,
+          total,
+          totalPages: total === 0 ? 0 : Math.ceil(total / parsed.limit),
+        },
+      },
+    });
+  } catch (err) {
+    return next(err);
+  }
+};
+
+export const getSuperAdminById = async (req, res, next) => {
+  try {
+    const id = parsePositiveIntParam(req.params.id);
+    if (!id) {
+      return res.status(400).json({ success: false, message: 'Invalid user ID.' });
+    }
+
+    const account = await prisma.user.findUnique({
+      where: { id },
+      select: SUPER_ADMIN_SELECT,
+    });
+
+    if (!account || account.role !== 'SUPER_ADMIN') {
+      return res.status(404).json({ success: false, message: 'Super admin not found.' });
+    }
+
+    return res.status(200).json({ success: true, data: account });
+  } catch (err) {
+    return next(err);
+  }
+};
+
+export const createSuperAdmin = async (req, res, next) => {
+  try {
+    if (!parsePlainObject(req.body)) {
+      return res.status(400).json({ success: false, message: 'Request body must be a JSON object.' });
+    }
+
+    const nameParsed = parseName(req.body.name);
+    if (nameParsed.error) {
+      return res.status(400).json({ success: false, message: nameParsed.error });
+    }
+
+    const usernameParsed = parseUsername(req.body.username);
+    if (usernameParsed.error) {
+      return res.status(400).json({ success: false, message: usernameParsed.error });
+    }
+
+    const passwordParsed = parsePassword(req.body.password);
+    if (passwordParsed.error) {
+      return res.status(400).json({ success: false, message: passwordParsed.error });
+    }
+
+    const available = await ensureUsernameAvailable(usernameParsed.value);
+    if (!available) {
+      return res.status(409).json({ success: false, message: 'Username already taken.' });
+    }
+
+    const created = await prisma.user.create({
+      data: {
+        name: nameParsed.value,
+        username: usernameParsed.value,
+        password: passwordParsed.value,
+        role: 'SUPER_ADMIN',
+        orgId: null,
+        createdById: req.user.id,
+      },
+      select: SUPER_ADMIN_SELECT,
+    });
+
+    return res.status(201).json({ success: true, data: created });
+  } catch (err) {
+    if (isUniqueViolation(err)) {
+      return res.status(409).json({ success: false, message: 'Username already taken.' });
+    }
+    return next(err);
+  }
+};
+
+export const updateSuperAdmin = async (req, res, next) => {
+  try {
+    const id = parsePositiveIntParam(req.params.id);
+    if (!id) {
+      return res.status(400).json({ success: false, message: 'Invalid user ID.' });
+    }
+
+    if (!parsePlainObject(req.body)) {
+      return res.status(400).json({ success: false, message: 'Request body must be a JSON object.' });
+    }
+
+    const data = {};
+    if (req.body.name !== undefined) {
+      const nameParsed = parseName(req.body.name);
+      if (nameParsed.error) {
+        return res.status(400).json({ success: false, message: nameParsed.error });
+      }
+      data.name = nameParsed.value;
+    }
+
+    if (req.body.username !== undefined) {
+      const usernameParsed = parseUsername(req.body.username);
+      if (usernameParsed.error) {
+        return res.status(400).json({ success: false, message: usernameParsed.error });
+      }
+      data.username = usernameParsed.value;
+    }
+
+    if (Object.keys(data).length === 0) {
+      return res.status(400).json({
+        success: false,
+        message: 'At least one editable field (name or username) is required.',
+      });
+    }
+
+    const existing = await prisma.user.findUnique({
+      where: { id },
+      select: { id: true, role: true },
+    });
+
+    if (!existing || existing.role !== 'SUPER_ADMIN') {
+      return res.status(404).json({ success: false, message: 'Super admin not found.' });
+    }
+
+    if (data.username !== undefined) {
+      const available = await ensureUsernameAvailable(data.username, id);
+      if (!available) {
+        return res.status(409).json({ success: false, message: 'Username already taken.' });
+      }
+    }
+
+    const updated = await prisma.user.update({
+      where: { id },
+      data,
+      select: SUPER_ADMIN_SELECT,
+    });
+
+    return res.status(200).json({ success: true, data: updated });
+  } catch (err) {
+    if (isUniqueViolation(err)) {
+      return res.status(409).json({ success: false, message: 'Username already taken.' });
+    }
+    return next(err);
+  }
+};
+
+export const updateSuperAdminStatus = async (req, res, next) => {
+  try {
+    const id = parsePositiveIntParam(req.params.id);
+    if (!id) {
+      return res.status(400).json({ success: false, message: 'Invalid user ID.' });
+    }
+
+    if (!parsePlainObject(req.body) || typeof req.body.isActive !== 'boolean') {
+      return res.status(400).json({ success: false, message: 'isActive must be a boolean.' });
+    }
+
+    if (id === req.user.id && req.body.isActive === false) {
+      return res.status(403).json({
+        success: false,
+        message: 'Cannot deactivate your own account.',
+      });
+    }
+
+    // Serializable isolation prevents concurrent mutual deactivations from leaving 0 active SUPER_ADMINs.
+    const outcome = await prisma.$transaction(
+      async (tx) => {
+        const existing = await tx.user.findUnique({
+          where: { id },
+          select: { id: true, role: true, isActive: true },
+        });
+
+        if (!existing || existing.role !== 'SUPER_ADMIN') {
+          return { status: 404, message: 'Super admin not found.' };
+        }
+
+        if (req.body.isActive === false && existing.isActive === true) {
+          const activeCount = await tx.user.count({
+            where: { role: 'SUPER_ADMIN', isActive: true },
+          });
+          if (activeCount <= 1) {
+            return {
+              status: 409,
+              message: 'At least one active SUPER_ADMIN must remain.',
+            };
+          }
+        }
+
+        const updated = await tx.user.update({
+          where: { id },
+          data: { isActive: req.body.isActive },
+          select: SUPER_ADMIN_SELECT,
+        });
+
+        return { status: 200, data: updated };
+      },
+      { isolationLevel: Prisma.TransactionIsolationLevel.Serializable }
+    );
+
+    if (outcome.status !== 200) {
+      return res.status(outcome.status).json({
+        success: false,
+        message: outcome.message,
+      });
+    }
+
+    return res.status(200).json({ success: true, data: outcome.data });
+  } catch (err) {
+    if (isSerializationConflict(err)) {
+      return res.status(409).json({
+        success: false,
+        message: 'Conflict while updating super admin status. Please retry.',
+      });
+    }
+    return next(err);
+  }
+};
+
+// =====================================================================
+// Admin Management (SUPER_ADMIN only)
+// =====================================================================
+
+export const listAdmins = async (req, res, next) => {
+  try {
+    const parsed = parseListQuery(req.query);
+    if (parsed.error) {
+      return res.status(400).json({ success: false, message: parsed.error });
+    }
+
+    const where = buildUserListWhere({
+      role: 'ADMIN',
+      status: parsed.status,
+      search: parsed.search,
+    });
+
+    const [rows, total] = await Promise.all([
+      prisma.user.findMany({
+        where,
+        orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+        skip: (parsed.page - 1) * parsed.limit,
+        take: parsed.limit,
+        select: ADMIN_SELECT,
+      }),
+      prisma.user.count({ where }),
+    ]);
+
+    return res.status(200).json({
+      success: true,
+      data: {
+        items: rows.map(formatAdmin),
+        pagination: {
+          page: parsed.page,
+          limit: parsed.limit,
+          total,
+          totalPages: total === 0 ? 0 : Math.ceil(total / parsed.limit),
+        },
+      },
+    });
+  } catch (err) {
+    return next(err);
+  }
+};
+
+export const getAdminById = async (req, res, next) => {
+  try {
+    const id = parsePositiveIntParam(req.params.id);
+    if (!id) {
+      return res.status(400).json({ success: false, message: 'Invalid user ID.' });
+    }
+
+    const admin = await prisma.user.findUnique({
+      where: { id },
+      select: ADMIN_SELECT,
+    });
+
+    if (!admin || admin.role !== 'ADMIN') {
+      return res.status(404).json({ success: false, message: 'Admin not found.' });
+    }
+
+    return res.status(200).json({ success: true, data: formatAdmin(admin) });
+  } catch (err) {
+    return next(err);
+  }
+};
+
+export const createAdmin = async (req, res, next) => {
+  try {
+    if (!parsePlainObject(req.body)) {
+      return res.status(400).json({ success: false, message: 'Request body must be a JSON object.' });
+    }
+
+    const nameParsed = parseName(req.body.name);
+    if (nameParsed.error) {
+      return res.status(400).json({ success: false, message: nameParsed.error });
+    }
+
+    const usernameParsed = parseUsername(req.body.username);
+    if (usernameParsed.error) {
+      return res.status(400).json({ success: false, message: usernameParsed.error });
+    }
+
+    const passwordParsed = parsePassword(req.body.password);
+    if (passwordParsed.error) {
+      return res.status(400).json({ success: false, message: passwordParsed.error });
+    }
+
+    const orgIdsParsed = parseOrgIds(req.body.orgIds, { allowEmpty: false });
+    if (orgIdsParsed.error) {
+      return res.status(400).json({ success: false, message: orgIdsParsed.error });
+    }
+
+    const orgIds = orgIdsParsed.value;
+    const orgs = await prisma.organization.findMany({
+      where: { id: { in: orgIds } },
+      select: { id: true, isActive: true },
+    });
+
+    if (orgs.length !== orgIds.length) {
+      return res.status(400).json({
+        success: false,
+        message: 'One or more organization IDs do not exist.',
+      });
+    }
+
+    if (orgs.some((org) => !org.isActive)) {
+      return res.status(400).json({
+        success: false,
+        message: 'Cannot assign a deactivated organization to a new admin.',
+      });
+    }
+
+    const available = await ensureUsernameAvailable(usernameParsed.value);
+    if (!available) {
+      return res.status(409).json({ success: false, message: 'Username already taken.' });
+    }
+
+    const created = await prisma.$transaction(async (tx) => {
+      const admin = await tx.user.create({
+        data: {
+          name: nameParsed.value,
+          username: usernameParsed.value,
+          password: passwordParsed.value,
+          role: 'ADMIN',
+          orgId: null,
+          createdById: req.user.id,
+        },
+        select: { id: true },
+      });
+
+      await tx.adminOrg.createMany({
+        data: orgIds.map((orgId) => ({
+          userId: admin.id,
+          orgId,
+        })),
+      });
+
+      return tx.user.findUnique({
+        where: { id: admin.id },
+        select: ADMIN_SELECT,
+      });
+    });
+
+    return res.status(201).json({ success: true, data: formatAdmin(created) });
+  } catch (err) {
+    if (isUniqueViolation(err)) {
+      return res.status(409).json({ success: false, message: 'Username already taken.' });
+    }
+    return next(err);
+  }
+};
+
+export const updateAdmin = async (req, res, next) => {
+  try {
+    const id = parsePositiveIntParam(req.params.id);
+    if (!id) {
+      return res.status(400).json({ success: false, message: 'Invalid user ID.' });
+    }
+
+    if (!parsePlainObject(req.body)) {
+      return res.status(400).json({ success: false, message: 'Request body must be a JSON object.' });
+    }
+
+    const data = {};
+    if (req.body.name !== undefined) {
+      const nameParsed = parseName(req.body.name);
+      if (nameParsed.error) {
+        return res.status(400).json({ success: false, message: nameParsed.error });
+      }
+      data.name = nameParsed.value;
+    }
+
+    if (req.body.username !== undefined) {
+      const usernameParsed = parseUsername(req.body.username);
+      if (usernameParsed.error) {
+        return res.status(400).json({ success: false, message: usernameParsed.error });
+      }
+      data.username = usernameParsed.value;
+    }
+
+    if (Object.keys(data).length === 0) {
+      return res.status(400).json({
+        success: false,
+        message: 'At least one editable field (name or username) is required.',
+      });
+    }
+
+    const existing = await prisma.user.findUnique({
+      where: { id },
+      select: { id: true, role: true },
+    });
+
+    if (!existing || existing.role !== 'ADMIN') {
+      return res.status(404).json({ success: false, message: 'Admin not found.' });
+    }
+
+    if (data.username !== undefined) {
+      const available = await ensureUsernameAvailable(data.username, id);
+      if (!available) {
+        return res.status(409).json({ success: false, message: 'Username already taken.' });
+      }
+    }
+
+    const updated = await prisma.user.update({
+      where: { id },
+      data,
+      select: ADMIN_SELECT,
+    });
+
+    return res.status(200).json({ success: true, data: formatAdmin(updated) });
+  } catch (err) {
+    if (isUniqueViolation(err)) {
+      return res.status(409).json({ success: false, message: 'Username already taken.' });
+    }
+    return next(err);
+  }
+};
+
+export const replaceAdminOrganizations = async (req, res, next) => {
+  try {
+    const id = parsePositiveIntParam(req.params.id);
+    if (!id) {
+      return res.status(400).json({ success: false, message: 'Invalid user ID.' });
+    }
+
+    if (!parsePlainObject(req.body)) {
+      return res.status(400).json({ success: false, message: 'Request body must be a JSON object.' });
+    }
+
+    const orgIdsParsed = parseOrgIds(req.body.orgIds, { allowEmpty: true });
+    if (orgIdsParsed.error) {
+      return res.status(400).json({ success: false, message: orgIdsParsed.error });
+    }
+    const orgIds = orgIdsParsed.value;
+
+    const outcome = await prisma.$transaction(async (tx) => {
+      const admin = await tx.user.findUnique({
+        where: { id },
+        select: {
+          id: true,
+          role: true,
+          adminOrgs: { select: { orgId: true } },
+        },
+      });
+
+      if (!admin || admin.role !== 'ADMIN') {
+        return { status: 404, message: 'Admin not found.' };
+      }
+
+      if (orgIds.length > 0) {
+        const orgs = await tx.organization.findMany({
+          where: { id: { in: orgIds } },
+          select: { id: true, isActive: true },
+        });
+
+        if (orgs.length !== orgIds.length) {
+          return { status: 400, message: 'One or more organization IDs do not exist.' };
+        }
+
+        // Keep already-assigned deactivated organizations; block newly assigning deactivated ones.
+        const currentlyAssigned = new Set(admin.adminOrgs.map((entry) => entry.orgId));
+        const hasNewInactiveOrg = orgs.some(
+          (org) => !org.isActive && !currentlyAssigned.has(org.id)
+        );
+        if (hasNewInactiveOrg) {
+          return {
+            status: 400,
+            message: 'Cannot newly assign a deactivated organization to an admin.',
+          };
+        }
+      }
+
+      await tx.adminOrg.deleteMany({ where: { userId: id } });
+
+      if (orgIds.length > 0) {
+        await tx.adminOrg.createMany({
+          data: orgIds.map((orgId) => ({ userId: id, orgId })),
+        });
+      }
+
+      const updated = await tx.user.findUnique({
+        where: { id },
+        select: ADMIN_SELECT,
+      });
+
+      return { status: 200, data: formatAdmin(updated) };
+    });
+
+    if (outcome.status !== 200) {
+      return res.status(outcome.status).json({
+        success: false,
+        message: outcome.message,
+      });
+    }
+
+    return res.status(200).json({ success: true, data: outcome.data });
+  } catch (err) {
+    return next(err);
+  }
+};
+
+export const updateAdminStatus = async (req, res, next) => {
+  try {
+    const id = parsePositiveIntParam(req.params.id);
+    if (!id) {
+      return res.status(400).json({ success: false, message: 'Invalid user ID.' });
+    }
+
+    if (!parsePlainObject(req.body) || typeof req.body.isActive !== 'boolean') {
+      return res.status(400).json({ success: false, message: 'isActive must be a boolean.' });
+    }
+
+    if (id === req.user.id && req.body.isActive === false) {
+      return res.status(403).json({
+        success: false,
+        message: 'Cannot deactivate your own account.',
+      });
+    }
+
+    const existing = await prisma.user.findUnique({
+      where: { id },
+      select: { id: true, role: true },
+    });
+
+    if (!existing || existing.role !== 'ADMIN') {
+      return res.status(404).json({ success: false, message: 'Admin not found.' });
+    }
+
+    const updated = await prisma.user.update({
+      where: { id },
+      data: { isActive: req.body.isActive },
+      select: ADMIN_SELECT,
+    });
+
+    return res.status(200).json({ success: true, data: formatAdmin(updated) });
+  } catch (err) {
+    return next(err);
+  }
+};
+
+// =====================================================================
+// User Management (SUPER_ADMIN and ADMIN)
+// =====================================================================
+
+export const listUsers = async (req, res, next) => {
+  try {
+    const parsed = parseListQuery(req.query, { allowOrgId: true });
+    if (parsed.error) {
+      return res.status(400).json({ success: false, message: parsed.error });
+    }
+
+    const where = buildUserListWhere({
+      role: 'USER',
+      status: parsed.status,
+      search: parsed.search,
+    });
+
+    if (req.user.role === 'ADMIN') {
+      const assignedOrgIds = await getAdminAssignedOrgIds(req.user.id);
+      if (parsed.orgId !== null) {
+        if (!assignedOrgIds.includes(parsed.orgId)) {
+          return res.status(404).json({
+            success: false,
+            message: 'Organization not found.',
+          });
+        }
+        where.orgId = parsed.orgId;
+      } else if (assignedOrgIds.length === 0) {
+        return res.status(200).json({
+          success: true,
+          data: {
+            items: [],
+            pagination: {
+              page: parsed.page,
+              limit: parsed.limit,
+              total: 0,
+              totalPages: 0,
+            },
+          },
+        });
+      } else {
+        where.orgId = { in: assignedOrgIds };
+      }
+    } else if (parsed.orgId !== null) {
+      where.orgId = parsed.orgId;
+    }
+
+    const [items, total] = await Promise.all([
+      prisma.user.findMany({
+        where,
+        orderBy: [{ createdAt: 'desc' }, { id: 'desc' }],
+        skip: (parsed.page - 1) * parsed.limit,
+        take: parsed.limit,
+        select: USER_SELECT,
+      }),
+      prisma.user.count({ where }),
+    ]);
+
+    return res.status(200).json({
+      success: true,
+      data: {
+        items,
+        pagination: {
+          page: parsed.page,
+          limit: parsed.limit,
+          total,
+          totalPages: total === 0 ? 0 : Math.ceil(total / parsed.limit),
+        },
+      },
+    });
+  } catch (err) {
+    return next(err);
+  }
+};
+
+export const getUserById = async (req, res, next) => {
+  try {
+    const id = parsePositiveIntParam(req.params.id);
+    if (!id) {
+      return res.status(400).json({ success: false, message: 'Invalid user ID.' });
+    }
+
+    const user = await prisma.user.findUnique({
+      where: { id },
+      select: USER_SELECT,
+    });
+
+    if (!user || user.role !== 'USER') {
+      return res.status(404).json({ success: false, message: 'User not found.' });
+    }
+
+    if (req.user.role === 'ADMIN') {
+      const allowed = user.orgId !== null && (await checkAdminOrgAccess(req.user, user.orgId));
+      if (!allowed) {
+        return res.status(404).json({ success: false, message: 'User not found.' });
+      }
+    }
+
+    return res.status(200).json({ success: true, data: user });
+  } catch (err) {
+    return next(err);
+  }
+};
+
+export const createUser = async (req, res, next) => {
+  try {
+    if (!parsePlainObject(req.body)) {
+      return res.status(400).json({ success: false, message: 'Request body must be a JSON object.' });
+    }
+
+    const nameParsed = parseName(req.body.name);
+    if (nameParsed.error) {
+      return res.status(400).json({ success: false, message: nameParsed.error });
+    }
+
+    const usernameParsed = parseUsername(req.body.username);
+    if (usernameParsed.error) {
+      return res.status(400).json({ success: false, message: usernameParsed.error });
+    }
+
+    const passwordParsed = parsePassword(req.body.password);
+    if (passwordParsed.error) {
+      return res.status(400).json({ success: false, message: passwordParsed.error });
+    }
+
+    const orgId = parsePositiveIntValue(req.body.orgId);
+    if (!orgId) {
+      return res.status(400).json({ success: false, message: 'orgId must be a positive integer.' });
+    }
+
+    const accessTypeParsed = parseAccessType(req.body.accessType, false);
+    if (accessTypeParsed.error) {
+      return res.status(400).json({ success: false, message: accessTypeParsed.error });
+    }
+
+    // ADMIN checks org assignment first; any unassigned orgId (existing or not) returns 404.
+    if (req.user.role === 'ADMIN') {
+      const allowed = await checkAdminOrgAccess(req.user, orgId);
+      if (!allowed) {
+        return res.status(404).json({ success: false, message: 'Organization not found.' });
+      }
+    }
+
+    const org = await prisma.organization.findUnique({
+      where: { id: orgId },
+      select: { id: true, isActive: true },
+    });
+
+    if (!org) {
+      return res.status(400).json({ success: false, message: 'Organization does not exist.' });
+    }
+
+    if (!org.isActive) {
+      return res.status(400).json({
+        success: false,
+        message: 'Cannot create user in a deactivated organization.',
+      });
+    }
+
+    const available = await ensureUsernameAvailable(usernameParsed.value);
+    if (!available) {
+      return res.status(409).json({ success: false, message: 'Username already taken.' });
+    }
+
+    const created = await prisma.user.create({
+      data: {
+        name: nameParsed.value,
+        username: usernameParsed.value,
+        password: passwordParsed.value,
+        role: 'USER',
+        orgId,
+        accessType: accessTypeParsed.value,
+        createdById: req.user.id,
+      },
+      select: USER_SELECT,
+    });
+
+    return res.status(201).json({ success: true, data: created });
+  } catch (err) {
+    if (isUniqueViolation(err)) {
+      return res.status(409).json({ success: false, message: 'Username already taken.' });
+    }
+    return next(err);
+  }
+};
+
+export const updateUser = async (req, res, next) => {
+  try {
+    const id = parsePositiveIntParam(req.params.id);
+    if (!id) {
+      return res.status(400).json({ success: false, message: 'Invalid user ID.' });
+    }
+
+    if (!parsePlainObject(req.body)) {
+      return res.status(400).json({ success: false, message: 'Request body must be a JSON object.' });
+    }
+
+    const data = {};
+    if (req.body.name !== undefined) {
+      const nameParsed = parseName(req.body.name);
+      if (nameParsed.error) {
+        return res.status(400).json({ success: false, message: nameParsed.error });
+      }
+      data.name = nameParsed.value;
+    }
+
+    if (req.body.username !== undefined) {
+      const usernameParsed = parseUsername(req.body.username);
+      if (usernameParsed.error) {
+        return res.status(400).json({ success: false, message: usernameParsed.error });
+      }
+      data.username = usernameParsed.value;
+    }
+
+    if (req.body.accessType !== undefined) {
+      const accessTypeParsed = parseAccessType(req.body.accessType, true);
+      if (accessTypeParsed.error) {
+        return res.status(400).json({ success: false, message: accessTypeParsed.error });
+      }
+      data.accessType = accessTypeParsed.value;
+    }
+
+    if (Object.keys(data).length === 0) {
+      return res.status(400).json({
+        success: false,
+        message: 'At least one editable field (name, username, or accessType) is required.',
+      });
+    }
+
+    const existing = await prisma.user.findUnique({
+      where: { id },
+      select: { id: true, role: true, orgId: true },
+    });
+
+    if (!existing || existing.role !== 'USER') {
+      return res.status(404).json({ success: false, message: 'User not found.' });
+    }
+
+    if (req.user.role === 'ADMIN') {
+      const allowed =
+        existing.orgId !== null && (await checkAdminOrgAccess(req.user, existing.orgId));
+      if (!allowed) {
+        return res.status(404).json({ success: false, message: 'User not found.' });
+      }
+    }
+
+    if (data.username !== undefined) {
+      const available = await ensureUsernameAvailable(data.username, id);
+      if (!available) {
+        return res.status(409).json({ success: false, message: 'Username already taken.' });
+      }
+    }
+
+    const updated = await prisma.user.update({
+      where: { id },
+      data,
+      select: USER_SELECT,
+    });
+
+    return res.status(200).json({ success: true, data: updated });
+  } catch (err) {
+    if (isUniqueViolation(err)) {
+      return res.status(409).json({ success: false, message: 'Username already taken.' });
+    }
+    return next(err);
+  }
+};
+
+export const updateUserStatus = async (req, res, next) => {
+  try {
+    const id = parsePositiveIntParam(req.params.id);
+    if (!id) {
+      return res.status(400).json({ success: false, message: 'Invalid user ID.' });
+    }
+
+    if (!parsePlainObject(req.body) || typeof req.body.isActive !== 'boolean') {
+      return res.status(400).json({ success: false, message: 'isActive must be a boolean.' });
+    }
+
+    if (id === req.user.id && req.body.isActive === false) {
+      return res.status(403).json({
+        success: false,
+        message: 'Cannot deactivate your own account.',
+      });
+    }
+
+    const existing = await prisma.user.findUnique({
+      where: { id },
+      select: { id: true, role: true, orgId: true },
+    });
+
+    if (!existing || existing.role !== 'USER') {
+      return res.status(404).json({ success: false, message: 'User not found.' });
+    }
+
+    if (req.user.role === 'ADMIN') {
+      const allowed =
+        existing.orgId !== null && (await checkAdminOrgAccess(req.user, existing.orgId));
+      if (!allowed) {
+        return res.status(404).json({ success: false, message: 'User not found.' });
+      }
+    }
+
+    const updated = await prisma.user.update({
+      where: { id },
+      data: { isActive: req.body.isActive },
+      select: USER_SELECT,
+    });
+
+    return res.status(200).json({ success: true, data: updated });
+  } catch (err) {
+    return next(err);
+  }
+};
+
+// =====================================================================
+// Password Reset (SUPER_ADMIN and ADMIN)
+// =====================================================================
+
+export const resetUserPassword = async (req, res, next) => {
+  try {
+    const id = parsePositiveIntParam(req.params.id);
+    if (!id) {
+      return res.status(400).json({ success: false, message: 'Invalid user ID.' });
+    }
+
+    if (!parsePlainObject(req.body)) {
+      return res.status(400).json({ success: false, message: 'Request body must be a JSON object.' });
+    }
+
+    const passwordParsed = parsePassword(req.body.newPassword);
+    if (passwordParsed.error) {
+      return res.status(400).json({ success: false, message: passwordParsed.error });
+    }
+
+    if (id === req.user.id) {
+      return res.status(403).json({
+        success: false,
+        message: 'Cannot reset your own password. Use change password instead.',
+      });
+    }
+
+    const target = await prisma.user.findUnique({
+      where: { id },
+      select: { id: true, role: true, orgId: true },
+    });
+
+    if (!target) {
+      return res.status(404).json({ success: false, message: 'Account not found.' });
+    }
+
+    if (req.user.role === 'ADMIN') {
+      const allowed =
+        target.role === 'USER' &&
+        target.orgId !== null &&
+        (await checkAdminOrgAccess(req.user, target.orgId));
+      if (!allowed) {
+        return res.status(404).json({ success: false, message: 'Account not found.' });
+      }
+    }
+
+    await prisma.user.update({
+      where: { id },
+      data: {
+        password: passwordParsed.value,
+        passwordChangedAt: new Date(),
+        passwordChangedById: req.user.id,
+      },
+    });
+
+    return res.status(200).json({
+      success: true,
+      data: { message: 'Password reset successfully.' },
+    });
+  } catch (err) {
+    return next(err);
+  }
+};

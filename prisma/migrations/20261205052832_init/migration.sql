@@ -21,18 +21,18 @@ CREATE TYPE "AlertSeverity" AS ENUM ('INFO', 'WARNING', 'CRITICAL');
 
 -- CreateTable
 CREATE TABLE "User" (
-    "id" TEXT NOT NULL,
+    "id" SERIAL NOT NULL,
     "name" TEXT NOT NULL,
     "username" TEXT NOT NULL,
-    "passwordHash" TEXT NOT NULL,
+    "password" TEXT NOT NULL,
     "role" "Role" NOT NULL,
-    "orgId" TEXT,
+    "orgId" INTEGER,
     "accessType" "AccessType" NOT NULL DEFAULT 'SELECTED',
     "isActive" BOOLEAN NOT NULL DEFAULT true,
     "lastLoginAt" TIMESTAMP(3),
     "passwordChangedAt" TIMESTAMP(3),
-    "passwordChangedById" TEXT,
-    "createdById" TEXT,
+    "passwordChangedById" INTEGER,
+    "createdById" INTEGER,
     "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
     "updatedAt" TIMESTAMP(3) NOT NULL,
 
@@ -41,7 +41,7 @@ CREATE TABLE "User" (
 
 -- CreateTable
 CREATE TABLE "Organization" (
-    "id" TEXT NOT NULL,
+    "id" SERIAL NOT NULL,
     "name" TEXT NOT NULL,
     "isActive" BOOLEAN NOT NULL DEFAULT true,
     "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -52,8 +52,8 @@ CREATE TABLE "Organization" (
 
 -- CreateTable
 CREATE TABLE "Place" (
-    "id" TEXT NOT NULL,
-    "orgId" TEXT NOT NULL,
+    "id" SERIAL NOT NULL,
+    "orgId" INTEGER NOT NULL,
     "name" TEXT NOT NULL,
     "address" TEXT,
     "city" TEXT,
@@ -66,8 +66,8 @@ CREATE TABLE "Place" (
 
 -- CreateTable
 CREATE TABLE "Unit" (
-    "id" TEXT NOT NULL,
-    "placeId" TEXT NOT NULL,
+    "id" SERIAL NOT NULL,
+    "placeId" INTEGER NOT NULL,
     "name" TEXT NOT NULL,
     "type" "UnitType" NOT NULL,
     "status" "UnitStatus" NOT NULL DEFAULT 'UNKNOWN',
@@ -81,7 +81,7 @@ CREATE TABLE "Unit" (
 
 -- CreateTable
 CREATE TABLE "Device" (
-    "id" TEXT NOT NULL,
+    "id" SERIAL NOT NULL,
     "serialNo" TEXT NOT NULL,
     "name" TEXT,
     "status" "DeviceStatus" NOT NULL DEFAULT 'IN_STOCK',
@@ -96,10 +96,10 @@ CREATE TABLE "Device" (
 
 -- CreateTable
 CREATE TABLE "DeviceAssignment" (
-    "id" TEXT NOT NULL,
-    "deviceId" TEXT NOT NULL,
-    "unitId" TEXT NOT NULL,
-    "orgId" TEXT NOT NULL,
+    "id" SERIAL NOT NULL,
+    "deviceId" INTEGER NOT NULL,
+    "unitId" INTEGER NOT NULL,
+    "orgId" INTEGER NOT NULL,
     "assignedAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
     "returnedAt" TIMESTAMP(3),
     "returnReason" TEXT,
@@ -109,8 +109,8 @@ CREATE TABLE "DeviceAssignment" (
 
 -- CreateTable
 CREATE TABLE "AdminOrg" (
-    "userId" TEXT NOT NULL,
-    "orgId" TEXT NOT NULL,
+    "userId" INTEGER NOT NULL,
+    "orgId" INTEGER NOT NULL,
     "createdAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
 
     CONSTRAINT "AdminOrg_pkey" PRIMARY KEY ("userId","orgId")
@@ -118,28 +118,28 @@ CREATE TABLE "AdminOrg" (
 
 -- CreateTable
 CREATE TABLE "PlaceAccess" (
-    "userId" TEXT NOT NULL,
-    "placeId" TEXT NOT NULL,
+    "userId" INTEGER NOT NULL,
+    "placeId" INTEGER NOT NULL,
 
     CONSTRAINT "PlaceAccess_pkey" PRIMARY KEY ("userId","placeId")
 );
 
 -- CreateTable
 CREATE TABLE "DeviceAccess" (
-    "userId" TEXT NOT NULL,
-    "deviceId" TEXT NOT NULL,
+    "userId" INTEGER NOT NULL,
+    "deviceId" INTEGER NOT NULL,
 
     CONSTRAINT "DeviceAccess_pkey" PRIMARY KEY ("userId","deviceId")
 );
 
 -- CreateTable
 CREATE TABLE "Alert" (
-    "id" TEXT NOT NULL,
+    "id" SERIAL NOT NULL,
     "externalId" TEXT,
-    "orgId" TEXT NOT NULL,
-    "placeId" TEXT NOT NULL,
-    "unitId" TEXT NOT NULL,
-    "deviceId" TEXT NOT NULL,
+    "orgId" INTEGER NOT NULL,
+    "placeId" INTEGER NOT NULL,
+    "unitId" INTEGER NOT NULL,
+    "deviceId" INTEGER NOT NULL,
     "type" "AlertType" NOT NULL,
     "severity" "AlertSeverity" NOT NULL DEFAULT 'WARNING',
     "description" TEXT,
@@ -148,7 +148,7 @@ CREATE TABLE "Alert" (
     "occurredAt" TIMESTAMP(3) NOT NULL,
     "receivedAt" TIMESTAMP(3) NOT NULL DEFAULT CURRENT_TIMESTAMP,
     "acknowledgedAt" TIMESTAMP(3),
-    "acknowledgedById" TEXT,
+    "acknowledgedById" INTEGER,
 
     CONSTRAINT "Alert_pkey" PRIMARY KEY ("id")
 );
@@ -260,3 +260,7 @@ ALTER TABLE "Alert" ADD CONSTRAINT "Alert_deviceId_fkey" FOREIGN KEY ("deviceId"
 
 -- AddForeignKey
 ALTER TABLE "Alert" ADD CONSTRAINT "Alert_acknowledgedById_fkey" FOREIGN KEY ("acknowledgedById") REFERENCES "User"("id") ON DELETE SET NULL ON UPDATE CASCADE;
+
+
+-- CreateIndex
+CREATE UNIQUE INDEX "one_active_assignment" ON "DeviceAssignment" ("deviceId") WHERE "returnedAt" IS NULL;

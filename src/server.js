@@ -1,13 +1,11 @@
-#!/usr/bin/env node
-
-const http = require('node:http');
-const app = require('../app');
-const env = require('../src/config/env');
-const prisma = require('../src/config/database');
+import http from 'node:http';
+import app from './app.js';
+import { env } from './config/env.js';
+import { prisma } from './config/prisma.js';
 
 const server = http.createServer(app);
 
-const shutdown = async (signal) => {
+const shutdown = (signal) => {
   console.log(`${signal} received. Closing HTTP server...`);
   server.close(async () => {
     await prisma.$disconnect();
