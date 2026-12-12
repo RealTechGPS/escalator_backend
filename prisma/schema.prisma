@@ -13,7 +13,7 @@ datasource db {
 
 // =====================================================================
 // Escalator and Lift Monitoring System
-// Hierarchy: Organization > Place > Unit (lift/escalator) > Device (camera)
+// Hierarchy: Organization > Location (Place: one lift or one escalator) > Device (camera)
 // =====================================================================
 
 // =====================================================================
@@ -73,17 +73,18 @@ model User {
 }
 
 // =====================================================================
-// PHASE 2: Organizations, places, lifts and escalators
+// PHASE 2: Organizations and locations (each location is a lift or an escalator)
 // =====================================================================
 
-enum UnitType {
+// What a location is
+enum PlaceType {
   LIFT
   ESCALATOR
 }
 
-// Working condition of a lift/escalator.
+// Working condition of a location (its lift/escalator).
 // Maintenance is a separate flag, because it can overlap with these.
-enum UnitStatus {
+enum PlaceStatus {
   UNKNOWN // no data received yet
   WORKING
   NOT_WORKING
@@ -104,42 +105,29 @@ model Organization {
   alerts      Alert[]
 }
 
-// A location of an organization, e.g. a mall or station
+// A location of an organization: the exact spot of ONE lift or ONE escalator.
+// Set "type" when creating it, then assign a device to it.
+// Never delete: set isActive = false (devices and alerts point to it).
 model Place {
-  id        Int       @id @default(autoincrement())
-  orgId     Int   // do not move a place to another org
-  name      String
-  address   String?
-  city      String?
-  isActive  Boolean  @default(true)
-  createdAt DateTime @default(now())
-  updatedAt DateTime @updatedAt
-
-  org        Organization  @relation(fields: [orgId], references: [id])
-  units      Unit[]
-  userAccess PlaceAccess[]
-  alerts     Alert[]
-
-  @@index([orgId])
-}
-
-// One lift or escalator. It stays even if its camera is replaced.
-model Unit {
   id               Int         @id @default(autoincrement())
-  placeId          Int
-  name             String     // e.g. "Lift 2"
-  type             UnitType
-  status           UnitStatus @default(UNKNOWN)
-  underMaintenance Boolean    @default(false) // set from hardware over MQTT
-  isActive         Boolean    @default(true)
-  createdAt        DateTime   @default(now())
-  updatedAt        DateTime   @updatedAt
+  orgId            Int         // do not move a place to another org
+  name             String      // e.g. "City Centre Mall - Lift 2"
+  type             PlaceType   // LIFT or ESCALATOR
+  address          String?
+  city             String?
+  status           PlaceStatus @default(UNKNOWN)
+  underMaintenance Boolean     @default(false) // set from hardware over MQTT
+  isActive         Boolean     @default(true)
+  createdAt        DateTime    @default(now())
+  updatedAt        DateTime    @updatedAt
 
-  place       Place              @relation(fields: [placeId], references: [id])
+  org         Organization       @relation(fields: [orgId], references: [id])
   assignments DeviceAssignment[]
+  userAccess  PlaceAccess[]
   alerts      Alert[]
 
-  @@unique([placeId, name]) // no duplicate names within a place
+  @@unique([orgId, name]) // no duplicate names within an organization
+  @@index([orgId])
 }
 
 // =====================================================================
@@ -148,7 +136,7 @@ model Unit {
 
 enum DeviceStatus {
   IN_STOCK // available to assign
-  ASSIGNED // fitted to a unit
+  ASSIGNED // fitted to a location
   RETURNED // taken back, waiting to be checked
   FAULTY
   RETIRED
@@ -182,18 +170,18 @@ model Device {
 model DeviceAssignment {
   id           Int        @id @default(autoincrement())
   deviceId     Int
-  unitId       Int
-  orgId        Int    // copy of the unit's org, for fast history queries
+  placeId      Int
+  orgId        Int    // copy of the place's org, for fast history queries
   assignedAt   DateTime  @default(now())
   returnedAt   DateTime?
   returnReason String?
 
   device Device       @relation(fields: [deviceId], references: [id])
-  unit   Unit         @relation(fields: [unitId], references: [id])
+  place  Place        @relation(fields: [placeId], references: [id])
   org    Organization @relation(fields: [orgId], references: [id])
 
   @@index([deviceId, returnedAt])
-  @@index([unitId, returnedAt])
+  @@index([placeId, returnedAt])
   @@index([orgId, returnedAt])
 }
 
@@ -261,7 +249,7 @@ enum AlertSeverity {
   CRITICAL
 }
 
-// orgId, placeId, unitId and deviceId are saved at the time of the event,
+// orgId, placeId and deviceId are saved at the time of the event,
 // so old alerts stay with the old org after a device is moved.
 // Always filter alerts by orgId first, then by the user's access.
 model Alert {
@@ -269,7 +257,6 @@ model Alert {
   externalId    String?       @unique // hardware event id, blocks duplicates
   orgId         Int
   placeId       Int
-  unitId        Int
   deviceId      Int
   type          AlertType
   severity      AlertSeverity @default(WARNING)
@@ -285,12 +272,10 @@ model Alert {
 
   org            Organization @relation(fields: [orgId], references: [id])
   place          Place        @relation(fields: [placeId], references: [id])
-  unit           Unit         @relation(fields: [unitId], references: [id])
   device         Device       @relation(fields: [deviceId], references: [id])
   acknowledgedBy User?        @relation(fields: [acknowledgedById], references: [id])
 
   @@index([orgId, occurredAt])
   @@index([placeId, occurredAt])
-  @@index([unitId, occurredAt])
   @@index([deviceId, occurredAt])
 }

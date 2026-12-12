@@ -2,6 +2,7 @@ import { Router } from 'express';
 import { prisma } from '../config/prisma.js';
 import authRoutes from './auth.routes.js';
 import organizationRoutes from './organization.routes.js';
+import placeRoutes from './place.routes.js';
 import { adminRoutes, superAdminRoutes, userRoutes } from './user.routes.js';
 
 const router = Router();
@@ -28,6 +29,7 @@ router.get('/health', async (req, res) => {
 
 router.use('/auth', authRoutes);
 router.use('/organizations', organizationRoutes);
+router.use('/places', placeRoutes);
 router.use('/super-admins', superAdminRoutes);
 router.use('/admins', adminRoutes);
 router.use('/users', userRoutes);
