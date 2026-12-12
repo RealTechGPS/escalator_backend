@@ -1,0 +1,690 @@
+# Backend API Inventory
+
+Complete inventory of all HTTP endpoints implemented in `d:\escalator\backend\src`, derived directly from the route and controller source files.
+
+## Global Conventions
+
+- **Base Prefix:** `/api` (mounted in `src/app.js` and `src/routes/index.js`).
+- **Response Envelopes:**
+  - Success: `{ "success": true, "data": ... }`
+  - Error: `{ "success": false, "message": "..." }`
+- **Global Middleware Errors (`src/middlewares/error.middleware.js`):**
+  - `400`: `"Invalid JSON payload."` (malformed JSON body)
+  - `404`: `"Route not found: <METHOD> <ORIGINAL_URL>"`
+  - `500`: `"Internal server error."` (unhandled exceptions)
+- **Authentication Errors (`requireAuth` in `src/middlewares/auth.middleware.js`):**
+  - `401`: `"Authentication required."` (missing `token` cookie)
+  - `401`: `"Invalid or expired token."` (bad JWT signature/expiry/claim, or user deleted)
+  - `401`: `"Session invalidated by password change."` (`decoded.iat < Math.floor(passwordChangedAt / 1000)`)
+  - `403`: `"Account is inactive."`
+  - `403`: `"Organization is inactive or missing."` (when `role === "USER"`)
+- **Role Authorization Error (`requireRole` in `src/middlewares/auth.middleware.js`):**
+  - `403`: `"Forbidden."`
+- **Unknown Body Fields:** Ignored across all endpoints (`req.body` is never passed directly to Prisma).
+
+---
+
+## 1. Health
+
+### `GET /api/health`
+- **Allowed Roles:** Public
+- **Purpose:** Verify API availability and PostgreSQL database connectivity.
+- **Path / Query Params:** None
+- **Request Body:** None
+- **Success Response (`200`):**
+  `{ "status": "ok", "database": "up", "uptimeSeconds": number, "timestamp": string (ISO-8601) }`
+- **Error Responses:**
+  - `503`: `"Database unavailable."`
+
+---
+
+## 2. Auth (`/api/auth`)
+
+### `POST /api/auth/login`
+- **Allowed Roles:** Public
+- **Purpose:** Authenticate by username and password, update `lastLoginAt`, and set the `httpOnly` `token` cookie (`HS256`).
+- **Path / Query Params:** None
+- **Request Body:**
+  - `username` (string, required, trimmed & lowercased, non-empty)
+  - `password` (string, required, non-empty, plain-text comparison)
+- **Success Response (`200`):**
+  - Sets `token` cookie (`httpOnly: true`, `sameSite: "lax"`, `secure` in production, `path: "/"`, `maxAge: env.cookieMaxAgeMs`).
+  - `SUPER_ADMIN` / `ADMIN`: `{ id, name, username, role, orgId }`
+  - `USER`: `{ id, name, username, role, orgId, org: { id, name } | null }`
+- **Error Responses:**
+  - `400`: `"Username and password must be strings."` (non-object body)
+  - `400`: `"Username and password are required."`
+  - `401`: `"Invalid username or password."`
+  - `403`: `"Account is inactive."` (checked only after password matches)
+  - `403`: `"Organization is inactive or missing."` (`USER` only, checked only after password matches)
+
+### `POST /api/auth/logout`
+- **Allowed Roles:** Public
+- **Purpose:** Clear the `token` authentication cookie.
+- **Path / Query Params:** None
+- **Request Body:** None
+- **Success Response (`200`):** `{ "message": "Logged out successfully." }`
+- **Error Responses:** None
+
+### `GET /api/auth/me`
+- **Allowed Roles:** Authenticated (`SUPER_ADMIN`, `ADMIN`, `USER`)
+- **Purpose:** Return the currently authenticated user's profile.
+- **Path / Query Params:** None
+- **Request Body:** None
+- **Success Response (`200`):**
+  - `SUPER_ADMIN` / `ADMIN`: `{ id, name, username, role, orgId }`
+  - `USER`: `{ id, name, username, role, orgId, org: { id, name } | null }`
+- **Error Responses:** `requireAuth` (`401`, `403`)
+
+### `PATCH /api/auth/password`
+- **Allowed Roles:** Authenticated (`SUPER_ADMIN`, `ADMIN`, `USER`)
+- **Purpose:** Change the current user's password, update `passwordChangedAt` and `passwordChangedById`, and issue a fresh `token` cookie.
+- **Path / Query Params:** None
+- **Request Body:**
+  - `currentPassword` (string, required, non-empty)
+  - `newPassword` (string, required, 6 to 64 characters, must differ from `currentPassword`)
+- **Success Response (`200`):** `{ "message": "Password changed successfully." }` (plus rotated `token` cookie)
+- **Error Responses:**
+  - `400`: `"Request body must be a JSON object."`
+  - `400`: `"Current password is required."`
+  - `400`: `"New password must be a string between 6 and 64 characters."`
+  - `400`: `"Current password is incorrect."`
+  - `400`: `"New password must be different from current password."`
+  - `401`: `"Invalid or expired token."` (plus `requireAuth` `401`/`403`)
+
+---
+
+## 3. Organizations (`/api/organizations`)
+
+### `GET /api/organizations`
+- **Allowed Roles:** `SUPER_ADMIN`, `ADMIN` (`ADMIN` sees only organizations in `AdminOrg`)
+- **Purpose:** List organizations newest first with active `placesCount` and pagination.
+- **Path Params:** None
+- **Query Params:**
+  - `page` (optional integer string `>= 1`, max `2147483647`, default `1`)
+  - `limit` (optional integer string `1..100`, default `10`)
+  - `search` (optional string, trimmed, case-insensitive substring on `name`, `%`/`_`/`\` escaped)
+  - `status` (optional enum `"active" | "inactive" | "all"`, default `"all"`)
+- **Request Body:** None
+- **Success Response (`200`):**
+  `{ items: [{ id, name, isActive, createdAt, updatedAt, placesCount }], pagination: { page, limit, total, totalPages } }`
+- **Error Responses:**
+  - `400`: `"Invalid page query parameter."`
+  - `400`: `"Invalid limit query parameter (must be 1 to 100)."`
+  - `400`: `"Invalid status query parameter (active, inactive, or all)."`
+  - `400`: `"Invalid search query parameter."`
+  - `requireAuth` (`401`, `403`), `requireRole` (`403`)
+
+### `GET /api/organizations/:id`
+- **Allowed Roles:** `SUPER_ADMIN`, `ADMIN` (`ADMIN` scoped to `AdminOrg`)
+- **Purpose:** Get one organization with resource counts and ordered `places`.
+- **Path Params:** `id` (required positive 32-bit integer)
+- **Query Params:** None
+- **Request Body:** None
+- **Success Response (`200`):**
+  `{ id, name, isActive, createdAt, updatedAt, counts: { places, users, admins, activeDevices }, places: [{ id, name, type, address, city, status, underMaintenance, isActive, createdAt, updatedAt, activeDevices }] }`
+  (`places` ordered active first `isActive desc`, then `name asc`, `id asc`; `counts.places` is total places)
+- **Error Responses:**
+  - `400`: `"Invalid organization ID."`
+  - `404`: `"Organization not found."` (also returned when `ADMIN` is not assigned to `:id`)
+  - `requireAuth` (`401`, `403`), `requireRole` (`403`)
+
+### `POST /api/organizations`
+- **Allowed Roles:** `SUPER_ADMIN`
+- **Purpose:** Create an organization and optional locations (`Place`) in a single transaction.
+- **Path / Query Params:** None
+- **Request Body:**
+  - `name` (string, required, trimmed, 2 to 100 chars, case-insensitively unique)
+  - `places` (array, optional, max 200 items). Each item:
+    - `name` (string, required, trimmed, 2 to 100 chars, unique per org case-insensitively and within request)
+    - `type` (`"LIFT" | "ESCALATOR"`, required)
+    - `address` (string | null, optional, trimmed, max 200 chars; `""` becomes `null`)
+    - `city` (string | null, optional, trimmed, max 200 chars; `""` becomes `null`)
+    - `isActive` (boolean, optional; validated as boolean if present, always created as `true`)
+    - `id` must not be supplied on create; `status` and `underMaintenance` are ignored
+- **Success Response (`201`):**
+  `{ id, name, isActive, createdAt, updatedAt, places: [{ id, name, type, address, city, status, underMaintenance, isActive, createdAt, updatedAt, activeDevices }] }`
+- **Error Responses:**
+  - `400`: `"Request body must be a JSON object."`, `"Organization name must be a string."`, `"Organization name must be between 2 and 100 characters."`, `"places must be an array."`, `"A maximum of 200 places is allowed per request."`, `"Each place must be a JSON object."`, `"Place id cannot be specified when creating an organization."`, `"Place name must be a string."`, `"Place name must be between 2 and 100 characters."`, `"Duplicate place names are not allowed in the same request."`, `"Place type must be LIFT or ESCALATOR."`, `"Place address must be a string."`, `"Place address must be at most 200 characters."`, `"Place city must be a string."`, `"Place city must be at most 200 characters."`, `"Place isActive must be a boolean."`
+  - `409`: `"Organization name already exists."`, `"Place name already exists in this organization."` (also on `P2002`)
+  - `requireAuth` (`401`, `403`), `requireRole` (`403`)
+
+### `PATCH /api/organizations/:id`
+- **Allowed Roles:** `SUPER_ADMIN`
+- **Purpose:** Update an organization's `name` and/or create/update its `places` in one atomic transaction.
+- **Path Params:** `id` (required positive 32-bit integer)
+- **Query Params:** None
+- **Request Body:** At least one of `name` or `places` required:
+  - `name` (string, optional, trimmed, 2 to 100 chars)
+  - `places` (array, optional, max 200 items). Each item:
+    - With `id` (positive 32-bit integer belonging to this org, no duplicate `id`s in request): updates any provided `name`, `type`, `address`, `city`, `isActive`
+    - Without `id`: creates new active place (`name` and `type` required, `isActive` forced `true`)
+    - Omitted places remain untouched; `status` and `underMaintenance` are ignored
+- **Success Response (`200`):**
+  `{ id, name, isActive, createdAt, updatedAt, places: [{ id, name, type, address, city, status, underMaintenance, isActive, createdAt, updatedAt, activeDevices }] }`
+- **Error Responses:**
+  - `400`: `"Invalid organization ID."`, `"Request body must be a JSON object."`, `"At least one of name or places is required."`, `"Each place id must be a positive integer."`, `"Duplicate place id in request."`, `"Place does not belong to this organization."`, plus all org/place field validation errors from `POST /api/organizations`
+  - `404`: `"Organization not found."`
+  - `409`: `"Organization name already exists."`, `"Cannot add places to a deactivated organization."`, `"Place name already exists in this organization."`, `"Cannot change type of a place that has device assignments."`, `"Cannot deactivate a place with an active device assignment."`
+  - `requireAuth` (`401`, `403`), `requireRole` (`403`)
+
+### `PATCH /api/organizations/:id/status`
+- **Allowed Roles:** `SUPER_ADMIN`
+- **Purpose:** Activate or deactivate an organization without modifying child records.
+- **Path Params:** `id` (required positive 32-bit integer)
+- **Query Params:** None
+- **Request Body:**
+  - `isActive` (boolean, required)
+- **Success Response (`200`):** `{ id, name, isActive, createdAt, updatedAt }`
+- **Error Responses:**
+  - `400`: `"Invalid organization ID."`, `"Request body must be a JSON object."`, `"isActive must be a boolean."`
+  - `404`: `"Organization not found."`
+  - `requireAuth` (`401`, `403`), `requireRole` (`403`)
+
+---
+
+## 4. Places (`/api/places`)
+
+### `GET /api/places`
+- **Allowed Roles:** `SUPER_ADMIN`, `ADMIN` (`ADMIN` scoped to `AdminOrg`; empty `items` if assigned to zero orgs)
+- **Purpose:** List locations newest first with filtering and organization summary.
+- **Path Params:** None
+- **Query Params:**
+  - `page` (optional integer string `>= 1`, default `1`)
+  - `limit` (optional integer string `1..100`, default `10`)
+  - `search` (optional string, trimmed, case-insensitive substring on `name`, `%`/`_`/`\` escaped)
+  - `orgId` (optional positive 32-bit integer string)
+  - `type` (optional `"LIFT" | "ESCALATOR"`)
+  - `status` (optional `"active" | "inactive" | "all"`, default `"all"`, filters `isActive`)
+- **Request Body:** None
+- **Success Response (`200`):**
+  `{ items: [{ id, orgId, name, type, address, city, status, underMaintenance, isActive, createdAt, updatedAt, activeDevices, org: { id, name, isActive } }], pagination: { page, limit, total, totalPages } }`
+- **Error Responses:**
+  - `400`: `"Invalid page query parameter."`, `"Invalid limit query parameter (must be 1 to 100)."`, `"Invalid status query parameter (active, inactive, or all)."`, `"Invalid search query parameter."`, `"Invalid orgId query parameter."`, `"Invalid type query parameter (LIFT or ESCALATOR)."`
+  - `404`: `"Organization not found."` (`ADMIN` filtering by unassigned `orgId`)
+  - `requireAuth` (`401`, `403`), `requireRole` (`403`)
+
+### `GET /api/places/:id`
+- **Allowed Roles:** `SUPER_ADMIN`, `ADMIN` (`ADMIN` scoped to `AdminOrg`)
+- **Purpose:** Get one location's details including `activeDevices` and `org` summary.
+- **Path Params:** `id` (required positive 32-bit integer)
+- **Query Params:** None
+- **Request Body:** None
+- **Success Response (`200`):**
+  `{ id, orgId, name, type, address, city, status, underMaintenance, isActive, createdAt, updatedAt, activeDevices, org: { id, name, isActive } }`
+- **Error Responses:**
+  - `400`: `"Invalid place ID."`
+  - `404`: `"Place not found."` (also when `ADMIN` is not assigned to the place's org)
+  - `requireAuth` (`401`, `403`), `requireRole` (`403`)
+
+---
+
+## 5. Super Admins (`/api/super-admins`)
+
+### `GET /api/super-admins`
+- **Allowed Roles:** `SUPER_ADMIN`
+- **Purpose:** List `SUPER_ADMIN` accounts newest first.
+- **Path Params:** None
+- **Query Params:**
+  - `page` (optional integer string `>= 1`, default `1`)
+  - `limit` (optional integer string `1..100`, default `10`)
+  - `search` (optional string, trimmed, case-insensitive on `name` or `username`, `%`/`_`/`\` escaped)
+  - `status` (optional `"active" | "inactive" | "all"`, default `"all"`)
+- **Request Body:** None
+- **Success Response (`200`):**
+  `{ items: [{ id, name, username, role, orgId, isActive, lastLoginAt, createdAt, updatedAt }], pagination: { page, limit, total, totalPages } }`
+- **Error Responses:**
+  - `400`: `"Invalid page query parameter."`, `"Invalid limit query parameter (must be 1 to 100)."`, `"Invalid status query parameter (active, inactive, or all)."`, `"Invalid search query parameter."`
+  - `requireAuth` (`401`, `403`), `requireRole` (`403`)
+
+### `GET /api/super-admins/:id`
+- **Allowed Roles:** `SUPER_ADMIN`
+- **Purpose:** Get one `SUPER_ADMIN` account by ID.
+- **Path Params:** `id` (required positive 32-bit integer)
+- **Query / Request Body:** None
+- **Success Response (`200`):** `{ id, name, username, role, orgId, isActive, lastLoginAt, createdAt, updatedAt }`
+- **Error Responses:**
+  - `400`: `"Invalid user ID."`
+  - `404`: `"Super admin not found."`
+  - `requireAuth` (`401`, `403`), `requireRole` (`403`)
+
+### `POST /api/super-admins`
+- **Allowed Roles:** `SUPER_ADMIN`
+- **Purpose:** Create a new `SUPER_ADMIN` account (`orgId: null`, `createdById` set).
+- **Path / Query Params:** None
+- **Request Body:**
+  - `name` (string, required, trimmed, 2 to 100 chars)
+  - `username` (string, required, trimmed & lowercased, 3 to 30 chars, `/^[a-z0-9._-]+$/`)
+  - `password` (string, required, 6 to 64 chars, not trimmed)
+- **Success Response (`201`):** `{ id, name, username, role, orgId, isActive, lastLoginAt, createdAt, updatedAt }`
+- **Error Responses:**
+  - `400`: `"Request body must be a JSON object."`, `"Name must be a string."`, `"Name must be between 2 and 100 characters."`, `"Username must be a string."`, `"Username must be 3 to 30 characters using only letters, numbers, ., _, or -."`, `"Password must be a string between 6 and 64 characters."`
+  - `409`: `"Username already taken."`
+  - `requireAuth` (`401`, `403`), `requireRole` (`403`)
+
+### `PATCH /api/super-admins/:id`
+- **Allowed Roles:** `SUPER_ADMIN`
+- **Purpose:** Update a `SUPER_ADMIN` account's `name` and/or `username`.
+- **Path Params:** `id` (required positive 32-bit integer)
+- **Query Params:** None
+- **Request Body:** At least one required:
+  - `name` (string, optional, trimmed, 2 to 100 chars)
+  - `username` (string, optional, trimmed & lowercased, 3 to 30 chars, `/^[a-z0-9._-]+$/`)
+- **Success Response (`200`):** `{ id, name, username, role, orgId, isActive, lastLoginAt, createdAt, updatedAt }`
+- **Error Responses:**
+  - `400`: `"Invalid user ID."`, `"Request body must be a JSON object."`, `"At least one editable field (name or username) is required."`, plus name/username validation errors
+  - `404`: `"Super admin not found."`
+  - `409`: `"Username already taken."`
+  - `requireAuth` (`401`, `403`), `requireRole` (`403`)
+
+### `PATCH /api/super-admins/:id/status`
+- **Allowed Roles:** `SUPER_ADMIN`
+- **Purpose:** Activate or deactivate another `SUPER_ADMIN` inside a `Serializable` transaction.
+- **Path Params:** `id` (required positive 32-bit integer)
+- **Query Params:** None
+- **Request Body:**
+  - `isActive` (boolean, required)
+- **Success Response (`200`):** `{ id, name, username, role, orgId, isActive, lastLoginAt, createdAt, updatedAt }`
+- **Error Responses:**
+  - `400`: `"Invalid user ID."`, `"isActive must be a boolean."`
+  - `403`: `"Cannot deactivate your own account."` (plus `requireAuth`/`requireRole`)
+  - `404`: `"Super admin not found."`
+  - `409`: `"At least one active SUPER_ADMIN must remain."`, `"Conflict while updating super admin status. Please retry."`
+
+---
+
+## 6. Admins (`/api/admins`)
+
+### `GET /api/admins`
+- **Allowed Roles:** `SUPER_ADMIN`
+- **Purpose:** List `ADMIN` accounts newest first with assigned `organizations`.
+- **Path Params:** None
+- **Query Params:** `page` (default `1`), `limit` (1..100, default `10`), `search` (`name` or `username`), `status` (`"active" | "inactive" | "all"`, default `"all"`)
+- **Request Body:** None
+- **Success Response (`200`):**
+  `{ items: [{ id, name, username, role, orgId, isActive, lastLoginAt, createdAt, updatedAt, organizations: [{ id, name, isActive }] }], pagination: { page, limit, total, totalPages } }`
+- **Error Responses:**
+  - `400`: query validation errors (`page`, `limit`, `status`, `search`)
+  - `requireAuth` (`401`, `403`), `requireRole` (`403`)
+
+### `GET /api/admins/:id`
+- **Allowed Roles:** `SUPER_ADMIN`
+- **Purpose:** Get one `ADMIN` account with assigned `organizations`.
+- **Path Params:** `id` (required positive 32-bit integer)
+- **Query / Request Body:** None
+- **Success Response (`200`):** `{ id, name, username, role, orgId, isActive, lastLoginAt, createdAt, updatedAt, organizations: [{ id, name, isActive }] }`
+- **Error Responses:**
+  - `400`: `"Invalid user ID."`
+  - `404`: `"Admin not found."`
+  - `requireAuth` (`401`, `403`), `requireRole` (`403`)
+
+### `POST /api/admins`
+- **Allowed Roles:** `SUPER_ADMIN`
+- **Purpose:** Create an `ADMIN` account with at least one active organization in one transaction.
+- **Path / Query Params:** None
+- **Request Body:**
+  - `name` (string, required, trimmed, 2 to 100 chars)
+  - `username` (string, required, trimmed & lowercased, 3 to 30 chars, `/^[a-z0-9._-]+$/`)
+  - `password` (string, required, 6 to 64 chars)
+  - `orgIds` (array of positive 32-bit integers, required, non-empty, deduplicated)
+- **Success Response (`201`):** `{ id, name, username, role, orgId, isActive, lastLoginAt, createdAt, updatedAt, organizations: [{ id, name, isActive }] }`
+- **Error Responses:**
+  - `400`: `"Request body must be a JSON object."`, name/username/password errors, `"orgIds must be an array of organization IDs."`, `"Each organization ID in orgIds must be a positive integer."`, `"At least one organization ID is required."`, `"One or more organization IDs do not exist."`, `"Cannot assign a deactivated organization to a new admin."`
+  - `409`: `"Username already taken."`
+  - `requireAuth` (`401`, `403`), `requireRole` (`403`)
+
+### `PATCH /api/admins/:id`
+- **Allowed Roles:** `SUPER_ADMIN`
+- **Purpose:** Update an `ADMIN` account's `name` and/or `username`.
+- **Path Params:** `id` (required positive 32-bit integer)
+- **Query Params:** None
+- **Request Body:** At least one of `name` (2..100 chars) or `username` (3..30 chars)
+- **Success Response (`200`):** `{ id, name, username, role, orgId, isActive, lastLoginAt, createdAt, updatedAt, organizations: [{ id, name, isActive }] }`
+- **Error Responses:**
+  - `400`: `"Invalid user ID."`, `"Request body must be a JSON object."`, `"At least one editable field (name or username) is required."`, name/username errors
+  - `404`: `"Admin not found."`
+  - `409`: `"Username already taken."`
+  - `requireAuth` (`401`, `403`), `requireRole` (`403`)
+
+### `PUT /api/admins/:id/organizations`
+- **Allowed Roles:** `SUPER_ADMIN`
+- **Purpose:** Replace an `ADMIN`'s assigned `AdminOrg` rows in a transaction.
+- **Path Params:** `id` (required positive 32-bit integer)
+- **Query Params:** None
+- **Request Body:**
+  - `orgIds` (array of positive 32-bit integers, required, deduplicated, empty `[]` allowed)
+- **Success Response (`200`):** `{ id, name, username, role, orgId, isActive, lastLoginAt, createdAt, updatedAt, organizations: [{ id, name, isActive }] }`
+- **Error Responses:**
+  - `400`: `"Invalid user ID."`, `"Request body must be a JSON object."`, `"orgIds must be an array of organization IDs."`, `"Each organization ID in orgIds must be a positive integer."`, `"One or more organization IDs do not exist."`, `"Cannot newly assign a deactivated organization to an admin."` (already-assigned inactive orgs may be kept)
+  - `404`: `"Admin not found."`
+  - `requireAuth` (`401`, `403`), `requireRole` (`403`)
+
+### `PATCH /api/admins/:id/status`
+- **Allowed Roles:** `SUPER_ADMIN`
+- **Purpose:** Activate or deactivate an `ADMIN` account.
+- **Path Params:** `id` (required positive 32-bit integer)
+- **Query Params:** None
+- **Request Body:**
+  - `isActive` (boolean, required)
+- **Success Response (`200`):** `{ id, name, username, role, orgId, isActive, lastLoginAt, createdAt, updatedAt, organizations: [{ id, name, isActive }] }`
+- **Error Responses:**
+  - `400`: `"Invalid user ID."`, `"isActive must be a boolean."`
+  - `403`: `"Cannot deactivate your own account."` (plus `requireAuth`/`requireRole`)
+  - `404`: `"Admin not found."`
+
+---
+
+## 7. Users (`/api/users`)
+
+### `GET /api/users`
+- **Allowed Roles:** `SUPER_ADMIN`, `ADMIN` (`ADMIN` scoped to `AdminOrg`; empty list if zero orgs)
+- **Purpose:** List `USER` accounts newest first.
+- **Path Params:** None
+- **Query Params:**
+  - `page` (default `1`), `limit` (1..100, default `10`), `search` (`name` or `username`), `status` (`"active" | "inactive" | "all"`, default `"all"`)
+  - `orgId` (optional positive 32-bit integer string)
+- **Request Body:** None
+- **Success Response (`200`):**
+  `{ items: [{ id, name, username, role, orgId, accessType, isActive, lastLoginAt, createdAt, updatedAt, org: { id, name, isActive } }], pagination: { page, limit, total, totalPages } }`
+- **Error Responses:**
+  - `400`: query validation errors (`page`, `limit`, `status`, `search`, `orgId`)
+  - `404`: `"Organization not found."` (`ADMIN` filtering by unassigned `orgId`)
+  - `requireAuth` (`401`, `403`), `requireRole` (`403`)
+
+### `GET /api/users/:id/access`
+- **Allowed Roles:** `SUPER_ADMIN`, `ADMIN` (`ADMIN` scoped to `AdminOrg`)
+- **Purpose:** Return a `USER` account's `accessType` and currently valid selected places and devices (registered before `GET /:id`).
+- **Path Params:** `id` (required positive 32-bit integer)
+- **Query / Request Body:** None
+- **Success Response (`200`):**
+  `{ accessType: "ALL" | "SELECTED", places: [{ id, name, type }], devices: [{ id, name, serialNo, placeId }] }`
+  (Empty arrays when `ALL`; stale rows for inactive places or non-`ASSIGNED` / inactive-place / other-org devices are skipped)
+- **Error Responses:**
+  - `400`: `"Invalid user ID."`, `"Only USER accounts have access settings."` (`SUPER_ADMIN` targeting `ADMIN` or `SUPER_ADMIN`), `"User does not belong to an organization."`
+  - `404`: `"User not found."` (also when `ADMIN` targets non-`USER` or out-of-scope `USER`)
+  - `requireAuth` (`401`, `403`), `requireRole` (`403`)
+
+### `PUT /api/users/:id/access`
+- **Allowed Roles:** `SUPER_ADMIN`, `ADMIN` (`ADMIN` scoped to `AdminOrg`)
+- **Purpose:** Replace a `USER` account's `accessType`, `PlaceAccess`, and `DeviceAccess` inside a `FOR UPDATE`-locked transaction (registered before `GET /:id`).
+- **Path Params:** `id` (required positive 32-bit integer)
+- **Query Params:** None
+- **Request Body:**
+  - `accessType` (`"ALL" | "SELECTED"`, required)
+  - `placeIds` (array of positive 32-bit integers, required when `SELECTED`, max 500, deduplicated, empty `[]` allowed; ignored when `ALL`)
+  - `deviceIds` (array of positive 32-bit integers, required when `SELECTED`, max 500, deduplicated, empty `[]` allowed; ignored when `ALL`)
+- **Success Response (`200`):**
+  Same shape as `GET /api/users/:id/access`: `{ accessType, places: [{ id, name, type }], devices: [{ id, name, serialNo, placeId }] }`
+- **Error Responses:**
+  - `400`: `"Invalid user ID."`, `"Request body must be a JSON object."`, `"accessType is required."`, `"accessType must be ALL or SELECTED."`, `"placeIds must be an array of IDs."`, `"A maximum of 500 placeIds is allowed."`, `"Each ID in placeIds must be a positive integer."`, `"deviceIds must be an array of IDs."`, `"A maximum of 500 deviceIds is allowed."`, `"Each ID in deviceIds must be a positive integer."`, `"Only USER accounts have access settings."`, `"User does not belong to an organization."`, `"One or more place IDs are invalid, inactive, or do not belong to the user organization."`, `"One or more device IDs are invalid or not currently assigned to this organization."`
+  - `404`: `"User not found."` (also when `ADMIN` targets non-`USER` or out-of-scope `USER`)
+  - `requireAuth` (`401`, `403`), `requireRole` (`403`)
+
+### `GET /api/users/:id`
+- **Allowed Roles:** `SUPER_ADMIN`, `ADMIN` (`ADMIN` scoped to `AdminOrg`)
+- **Purpose:** Get one `USER` account by ID.
+- **Path Params:** `id` (required positive 32-bit integer)
+- **Query / Request Body:** None
+- **Success Response (`200`):** `{ id, name, username, role, orgId, accessType, isActive, lastLoginAt, createdAt, updatedAt, org: { id, name, isActive } }`
+- **Error Responses:**
+  - `400`: `"Invalid user ID."`
+  - `404`: `"User not found."`
+  - `requireAuth` (`401`, `403`), `requireRole` (`403`)
+
+### `POST /api/users`
+- **Allowed Roles:** `SUPER_ADMIN`, `ADMIN` (`ADMIN` scoped to `AdminOrg`)
+- **Purpose:** Create a new `USER` account assigned to an active organization (starts as `SELECTED` with no access rows).
+- **Path / Query Params:** None
+- **Request Body:**
+  - `name` (string, required, trimmed, 2 to 100 chars)
+  - `username` (string, required, trimmed & lowercased, 3 to 30 chars, `/^[a-z0-9._-]+$/`)
+  - `password` (string, required, 6 to 64 chars)
+  - `orgId` (positive 32-bit integer, required, immutable after create)
+- **Success Response (`201`):** `{ id, name, username, role, orgId, accessType, isActive, lastLoginAt, createdAt, updatedAt, org: { id, name, isActive } }`
+- **Error Responses:**
+  - `400`: `"Request body must be a JSON object."`, name/username/password errors, `"orgId must be a positive integer."`, `"Organization does not exist."`, `"Cannot create user in a deactivated organization."`
+  - `404`: `"Organization not found."` (`ADMIN` passing unassigned `orgId`)
+  - `409`: `"Username already taken."`
+  - `requireAuth` (`401`, `403`), `requireRole` (`403`)
+
+### `PATCH /api/users/:id`
+- **Allowed Roles:** `SUPER_ADMIN`, `ADMIN` (`ADMIN` scoped to `AdminOrg`)
+- **Purpose:** Update a `USER` account's `name` and/or `username`.
+- **Path Params:** `id` (required positive 32-bit integer)
+- **Query Params:** None
+- **Request Body:** At least one required (access is managed via `PUT /api/users/:id/access`):
+  - `name` (string, optional, trimmed, 2 to 100 chars)
+  - `username` (string, optional, trimmed & lowercased, 3 to 30 chars)
+- **Success Response (`200`):** `{ id, name, username, role, orgId, accessType, isActive, lastLoginAt, createdAt, updatedAt, org: { id, name, isActive } }`
+- **Error Responses:**
+  - `400`: `"Invalid user ID."`, `"Request body must be a JSON object."`, `"At least one editable field (name or username) is required."`, name/username errors
+  - `404`: `"User not found."`
+  - `409`: `"Username already taken."`
+  - `requireAuth` (`401`, `403`), `requireRole` (`403`)
+
+### `PATCH /api/users/:id/status`
+- **Allowed Roles:** `SUPER_ADMIN`, `ADMIN` (`ADMIN` scoped to `AdminOrg`)
+- **Purpose:** Activate or deactivate a `USER` account.
+- **Path Params:** `id` (required positive 32-bit integer)
+- **Query Params:** None
+- **Request Body:**
+  - `isActive` (boolean, required)
+- **Success Response (`200`):** `{ id, name, username, role, orgId, accessType, isActive, lastLoginAt, createdAt, updatedAt, org: { id, name, isActive } }`
+- **Error Responses:**
+  - `400`: `"Invalid user ID."`, `"isActive must be a boolean."`
+  - `403`: `"Cannot deactivate your own account."` (plus `requireAuth`/`requireRole`)
+  - `404`: `"User not found."`
+
+### `PATCH /api/users/:id/password`
+- **Allowed Roles:** `SUPER_ADMIN`, `ADMIN` (`SUPER_ADMIN` can reset any other account; `ADMIN` can reset only `USER` accounts in `AdminOrg`)
+- **Purpose:** Reset another user's password and invalidate prior JWTs via `passwordChangedAt`.
+- **Path Params:** `id` (required positive 32-bit integer)
+- **Query Params:** None
+- **Request Body:**
+  - `newPassword` (string, required, 6 to 64 chars)
+- **Success Response (`200`):** `{ "message": "Password reset successfully." }`
+- **Error Responses:**
+  - `400`: `"Invalid user ID."`, `"Request body must be a JSON object."`, `"Password must be a string between 6 and 64 characters."`
+  - `403`: `"Cannot reset your own password. Use change password instead."` (plus `requireAuth`/`requireRole`)
+  - `404`: `"Account not found."`
+
+---
+
+## 8. Devices (`/api/devices`)
+
+### `GET /api/devices`
+- **Allowed Roles:** `SUPER_ADMIN`, `ADMIN` (`ADMIN` sees only `ASSIGNED` devices in `AdminOrg` orgs, with `streamUrl` omitted; empty list if zero orgs)
+- **Purpose:** List devices newest first with optional search, status, org, and place filters.
+- **Path Params:** None
+- **Query Params:**
+  - `page` (optional integer string `>= 1`, default `1`)
+  - `limit` (optional integer string `1..100`, default `10`)
+  - `search` (optional string, trimmed, case-insensitive on `serialNo` or `name`, `%`/`_`/`\` escaped)
+  - `status` (optional `"IN_STOCK" | "ASSIGNED" | "RETURNED" | "FAULTY" | "RETIRED" | "all"`, default `"all"`)
+  - `orgId` (optional positive 32-bit integer string; active assignment org)
+  - `placeId` (optional positive 32-bit integer string; active assignment place)
+- **Request Body:** None
+- **Success Response (`200`):**
+  - `SUPER_ADMIN`: `{ items: [{ id, serialNo, name, status, hasMic, lastSeenAt, createdAt, updatedAt, streamUrl, currentAssignment }], pagination: { page, limit, total, totalPages } }`
+  - `ADMIN`: same items without `streamUrl`; `currentAssignment` is `{ id, assignedAt, org: { id, name }, place: { id, name, type } } | null`
+- **Error Responses:**
+  - `400`: `"Invalid page query parameter."`, `"Invalid limit query parameter (must be 1 to 100)."`, `"Invalid status query parameter."`, `"Invalid search query parameter."`, `"Invalid orgId query parameter."`, `"Invalid placeId query parameter."`
+  - `404`: `"Organization not found."` (`ADMIN` with unassigned `orgId`), `"Place not found."` (`ADMIN` with missing or unassigned `placeId`)
+  - `requireAuth` (`401`, `403`), `requireRole` (`403`)
+
+### `POST /api/devices/return`
+- **Allowed Roles:** `SUPER_ADMIN`
+- **Purpose:** Return multiple `ASSIGNED` devices in one all-or-nothing transaction and clear their `DeviceAccess` rows (registered before `/:id` routes).
+- **Path / Query Params:** None
+- **Request Body:**
+  - `deviceIds` (array of positive 32-bit integers, required, 1 to 100 items, deduplicated)
+  - `reason` (string | null, optional, trimmed, max 500 chars; `""` becomes `null`)
+- **Success Response (`200`):**
+  `{ returnedCount, items: [{ id, serialNo, name, status, hasMic, lastSeenAt, createdAt, updatedAt, streamUrl, currentAssignment: null }] }`
+- **Error Responses:**
+  - `400`: `"Request body must be a JSON object."`, `"deviceIds must be an array of device IDs."`, `"At least one device ID is required."`, `"A maximum of 100 device IDs is allowed per request."`, `"Each device ID in deviceIds must be a positive integer."`, `"Return reason must be a string."`, `"Return reason must be at most 500 characters."`
+  - `404`: `"One or more devices not found."`
+  - `409`: `"All devices must be ASSIGNED to return."`, `"One or more devices are no longer ASSIGNED."`, `"One or more devices do not have an active assignment."`
+  - `requireAuth` (`401`, `403`), `requireRole` (`403`)
+
+### `POST /api/devices`
+- **Allowed Roles:** `SUPER_ADMIN`
+- **Purpose:** Create a device as `IN_STOCK`, or create and assign it to an active `Place` as `ASSIGNED` in one transaction.
+- **Path / Query Params:** None
+- **Request Body:**
+  - `serialNo` (string, required, trimmed, 3 to 64 chars, `/^[A-Za-z0-9._-]+$/`, case-insensitively unique)
+  - `name` (string | null, optional, trimmed, max 100 chars; `""` becomes `null`)
+  - `streamUrl` (string | null, optional, trimmed, max 500 chars, valid URL with `http`, `https`, `rtsp`, `rtsps`, `rtmp`, or `rtmps` and non-empty hostname; `""` becomes `null`)
+  - `hasMic` (boolean, optional, default `false`)
+  - `placeId` (positive 32-bit integer, optional; assigns device if given)
+  - `orgId` (positive 32-bit integer, optional; rejected if `placeId` omitted, must match `place.orgId` if both given)
+  - `status` and `lastSeenAt` are ignored
+- **Success Response (`201`):**
+  `{ id, serialNo, name, status, hasMic, lastSeenAt, createdAt, updatedAt, streamUrl, currentAssignment }`
+- **Error Responses:**
+  - `400`: `"Request body must be a JSON object."`, serial/name/streamUrl/hasMic/orgId/placeId errors, `"orgId cannot be specified without placeId."`, `"orgId does not match the place organization."`, `"Place and its organization must be active."`
+  - `404`: `"Place not found."`
+  - `409`: `"Serial number already exists."`
+  - `requireAuth` (`401`, `403`), `requireRole` (`403`)
+
+### `GET /api/devices/:id`
+- **Allowed Roles:** `SUPER_ADMIN`, `ADMIN` (`ADMIN` limited to `ASSIGNED` devices in `AdminOrg`)
+- **Purpose:** Get device details; `SUPER_ADMIN` receives `streamUrl` and `assignments` history, while `ADMIN` receives only `currentAssignment`.
+- **Path Params:** `id` (required positive 32-bit integer)
+- **Query / Request Body:** None
+- **Success Response (`200`):**
+  - `SUPER_ADMIN`: `{ id, serialNo, name, status, hasMic, lastSeenAt, createdAt, updatedAt, streamUrl, currentAssignment, assignments: [{ id, assignedAt, returnedAt, returnReason, org: { id, name }, place: { id, name, type } }] }`
+  - `ADMIN`: `{ id, serialNo, name, status, hasMic, lastSeenAt, createdAt, updatedAt, currentAssignment }` (no `streamUrl`, no `assignments`)
+- **Error Responses:**
+  - `400`: `"Invalid device ID."`
+  - `404`: `"Device not found."` (also when `ADMIN` requests non-`ASSIGNED` or out-of-scope device)
+  - `requireAuth` (`401`, `403`), `requireRole` (`403`)
+
+### `PATCH /api/devices/:id`
+- **Allowed Roles:** `SUPER_ADMIN`
+- **Purpose:** Edit `serialNo` (allowed at any status), `name`, `streamUrl`, and/or `hasMic`.
+- **Path Params:** `id` (required positive 32-bit integer)
+- **Query Params:** None
+- **Request Body:** At least one required (`status` and `lastSeenAt` ignored):
+  - `serialNo` (string, optional, trimmed, 3 to 64 chars, `/^[A-Za-z0-9._-]+$/`)
+  - `name` (string | null, optional, trimmed, max 100 chars; `""` -> `null`)
+  - `streamUrl` (string | null, optional, trimmed, max 500 chars, allowed URL scheme; `""` -> `null`)
+  - `hasMic` (boolean, optional)
+- **Success Response (`200`):**
+  `{ id, serialNo, name, status, hasMic, lastSeenAt, createdAt, updatedAt, streamUrl, currentAssignment }`
+- **Error Responses:**
+  - `400`: `"Invalid device ID."`, `"Request body must be a JSON object."`, `"At least one editable field (serialNo, name, streamUrl, or hasMic) is required."`, field validation errors
+  - `404`: `"Device not found."`
+  - `409`: `"Serial number already exists."`
+  - `requireAuth` (`401`, `403`), `requireRole` (`403`)
+
+### `POST /api/devices/:id/assign`
+- **Allowed Roles:** `SUPER_ADMIN`
+- **Purpose:** Assign an `IN_STOCK` device to an active `Place` of an active `Organization`.
+- **Path Params:** `id` (required positive 32-bit integer)
+- **Query Params:** None
+- **Request Body:**
+  - `placeId` (positive 32-bit integer, required)
+- **Success Response (`200`):**
+  `{ id, serialNo, name, status, hasMic, lastSeenAt, createdAt, updatedAt, streamUrl, currentAssignment }`
+- **Error Responses:**
+  - `400`: `"Invalid device ID."`, `"Request body must be a JSON object."`, `"placeId must be a positive integer."`, `"Place and its organization must be active."`
+  - `404`: `"Device not found."`, `"Place not found."`
+  - `409`: `"Only IN_STOCK devices can be assigned."`, `"Device is no longer IN_STOCK."`, `"Device already has an active assignment."` (`P2002` from `one_active_assignment`)
+  - `requireAuth` (`401`, `403`), `requireRole` (`403`)
+
+### `POST /api/devices/:id/reassign`
+- **Allowed Roles:** `SUPER_ADMIN`
+- **Purpose:** Move an `ASSIGNED` device to another active `Place`, closing the previous assignment (`returnReason: "Reassigned"`) and deleting `DeviceAccess` rows if changing organizations.
+- **Path Params:** `id` (required positive 32-bit integer)
+- **Query Params:** None
+- **Request Body:**
+  - `placeId` (positive 32-bit integer, required, must differ from current `placeId`)
+- **Success Response (`200`):**
+  `{ id, serialNo, name, status, hasMic, lastSeenAt, createdAt, updatedAt, streamUrl, currentAssignment }`
+- **Error Responses:**
+  - `400`: `"Invalid device ID."`, `"Request body must be a JSON object."`, `"placeId must be a positive integer."`, `"Device is already assigned to this location."`, `"Place and its organization must be active."`
+  - `404`: `"Device not found."`, `"Place not found."`
+  - `409`: `"Only ASSIGNED devices can be reassigned."`, `"Device does not have an active assignment."`, `"Device assignment changed concurrently."`, `"Device already has an active assignment."`
+  - `requireAuth` (`401`, `403`), `requireRole` (`403`)
+
+### `POST /api/devices/:id/return`
+- **Allowed Roles:** `SUPER_ADMIN`
+- **Purpose:** Return an `ASSIGNED` device (works even if org/place is deactivated), set status `RETURNED`, close active assignment, and delete `DeviceAccess` rows.
+- **Path Params:** `id` (required positive 32-bit integer)
+- **Query Params:** None
+- **Request Body:** Optional (omitted body treated as `{}`):
+  - `reason` (string | null, optional, trimmed, max 500 chars; `""` becomes `null`)
+- **Success Response (`200`):**
+  `{ id, serialNo, name, status, hasMic, lastSeenAt, createdAt, updatedAt, streamUrl, currentAssignment: null }`
+- **Error Responses:**
+  - `400`: `"Invalid device ID."`, `"Request body must be a JSON object."`, `"Return reason must be a string."`, `"Return reason must be at most 500 characters."`
+  - `404`: `"Device not found."`
+  - `409`: `"Only ASSIGNED devices can be returned."`, `"Device is no longer ASSIGNED."`, `"Device does not have an active assignment."`
+  - `requireAuth` (`401`, `403`), `requireRole` (`403`)
+
+### `PATCH /api/devices/:id/status`
+- **Allowed Roles:** `SUPER_ADMIN`
+- **Purpose:** Manually transition a device's status according to the allowed state machine.
+- **Path Params:** `id` (required positive 32-bit integer)
+- **Query Params:** None
+- **Request Body:**
+  - `status` (`"IN_STOCK" | "ASSIGNED" | "RETURNED" | "FAULTY" | "RETIRED"`, required)
+- **Success Response (`200`):**
+  `{ id, serialNo, name, status, hasMic, lastSeenAt, createdAt, updatedAt, streamUrl, currentAssignment }`
+- **Error Responses:**
+  - `400`: `"Invalid device ID."`, `"status must be a valid DeviceStatus."`
+  - `404`: `"Device not found."`
+  - `409`: `"Cannot change device status from <CURRENT> to <TARGET>."`, `"Device status changed concurrently."`
+  - `requireAuth` (`401`, `403`), `requireRole` (`403`)
+
+---
+
+## Special Behaviors
+
+### 1. ADMIN Reduced View of Devices (`src/controllers/device.controller.js`)
+- `GET /api/devices` and `GET /api/devices/:id` restrict `ADMIN` callers to devices with `status: "ASSIGNED"` whose open assignment (`returnedAt: null`) belongs to an organization in their `AdminOrg` rows.
+- Out-of-scope or non-`ASSIGNED` devices (and out-of-scope `orgId` or `placeId` query filters) return `404`. An `ADMIN` with zero `AdminOrg` rows and no `orgId`/`placeId` filter receives `200` with an empty list.
+- `ADMIN` responses omit both `streamUrl` and `assignments` history.
+
+### 2. Last-Active-Super-Admin Guard (`src/controllers/user.controller.js`)
+- `PATCH /api/super-admins/:id/status` blocks self-deactivation (`403` `"Cannot deactivate your own account."`).
+- Deactivating another `SUPER_ADMIN` runs inside a `Prisma.TransactionIsolationLevel.Serializable` transaction that counts active `SUPER_ADMIN` rows and rejects with `409` `"At least one active SUPER_ADMIN must remain."` if `activeCount <= 1`.
+- Concurrent serialization conflicts (`P2034` / PostgreSQL `40001`) return `409` `"Conflict while updating super admin status. Please retry."`.
+
+### 3. Device Manual Status Transition Table (`PATCH /api/devices/:id/status`)
+Setting the same status again always returns `200`. Any transition not marked `200` below returns `409`.
+
+| From \ To | `IN_STOCK` | `ASSIGNED` | `RETURNED` | `FAULTY` | `RETIRED` |
+|---|---|---|---|---|---|
+| `IN_STOCK` | `200` (same) | `409` | `409` | `200` | `200` |
+| `ASSIGNED` | `409` | `200` (same) | `409` | `409` | `409` |
+| `RETURNED` | `200` | `409` | `200` (same) | `200` | `200` |
+| `FAULTY` | `200` | `409` | `409` | `200` (same) | `200` |
+| `RETIRED` | `409` | `409` | `409` | `409` | `200` (same) |
+
+### 4. User Visibility Rules (`src/utils/access.js` & `/api/users/:id/access`)
+`getPlaceFilter(user)` and `getDeviceFilter(user)` produce Prisma `where` clauses (not yet wired into existing controllers):
+- **`SUPER_ADMIN`:** `{}` (unrestricted).
+- **`ADMIN`:** Places and `ASSIGNED` devices whose open assignment belongs to organizations in their `AdminOrg` rows.
+- **`USER` (`accessType: "ALL"`):** Active places (`isActive: true`) in `user.orgId`, and `ASSIGNED` devices with an open `DeviceAssignment` (`returnedAt: null`) to an active place in `user.orgId`.
+- **`USER` (`accessType: "SELECTED"`):**
+  - Places: active places in `user.orgId` present in `PlaceAccess`.
+  - Devices: `ASSIGNED` devices with an open `DeviceAssignment` (`returnedAt: null`) to an active place in `user.orgId` that are either in `DeviceAccess` OR assigned to an active place in `PlaceAccess`.
+- Inactive places and non-`ASSIGNED` devices are never visible to a `USER`, and `GET /api/users/:id/access` skips stale rows for inactive places or invalid/unassigned devices.
+
+---
+
+## Endpoint Totals
+
+| Module | Prefix | Endpoints |
+|---|---|---:|
+| Health | `/api/health` | 1 |
+| Auth | `/api/auth` | 4 |
+| Organizations | `/api/organizations` | 5 |
+| Places | `/api/places` | 2 |
+| Super Admins | `/api/super-admins` | 5 |
+| Admins | `/api/admins` | 6 |
+| Users | `/api/users` | 8 |
+| Devices | `/api/devices` | 9 |
+| **Total** | | **40** |

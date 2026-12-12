@@ -942,11 +942,6 @@ export const createUser = async (req, res, next) => {
       return res.status(400).json({ success: false, message: 'orgId must be a positive integer.' });
     }
 
-    const accessTypeParsed = parseAccessType(req.body.accessType, false);
-    if (accessTypeParsed.error) {
-      return res.status(400).json({ success: false, message: accessTypeParsed.error });
-    }
-
     // ADMIN checks org assignment first; any unassigned orgId (existing or not) returns 404.
     if (req.user.role === 'ADMIN') {
       const allowed = await checkAdminOrgAccess(req.user, orgId);
@@ -983,7 +978,7 @@ export const createUser = async (req, res, next) => {
         password: passwordParsed.value,
         role: 'USER',
         orgId,
-        accessType: accessTypeParsed.value,
+        accessType: 'SELECTED',
         createdById: req.user.id,
       },
       select: USER_SELECT,
@@ -1026,18 +1021,10 @@ export const updateUser = async (req, res, next) => {
       data.username = usernameParsed.value;
     }
 
-    if (req.body.accessType !== undefined) {
-      const accessTypeParsed = parseAccessType(req.body.accessType, true);
-      if (accessTypeParsed.error) {
-        return res.status(400).json({ success: false, message: accessTypeParsed.error });
-      }
-      data.accessType = accessTypeParsed.value;
-    }
-
     if (Object.keys(data).length === 0) {
       return res.status(400).json({
         success: false,
-        message: 'At least one editable field (name, username, or accessType) is required.',
+        message: 'At least one editable field (name or username) is required.',
       });
     }
 
