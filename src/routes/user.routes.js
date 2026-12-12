@@ -12,8 +12,10 @@ import {
   updateSuperAdmin,
   updateSuperAdminStatus,
   createUser,
+  getUserAccess,
   getUserById,
   listUsers,
+  putUserAccess,
   resetUserPassword,
   updateUser,
   updateUserStatus,
@@ -40,6 +42,8 @@ adminRoutes.patch('/:id/status', updateAdminStatus);
 export const userRoutes = Router();
 userRoutes.use(requireAuth, requireRole('SUPER_ADMIN', 'ADMIN'));
 userRoutes.get('/', listUsers);
+userRoutes.get('/:id/access', getUserAccess);
+userRoutes.put('/:id/access', putUserAccess);
 userRoutes.get('/:id', getUserById);
 userRoutes.post('/', createUser);
 userRoutes.patch('/:id', updateUser);

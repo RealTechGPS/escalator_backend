@@ -6,6 +6,7 @@ import {
 } from './organization.controller.js';
 
 const MAX_INT4 = 2147483647;
+const MAX_ACCESS_IDS = 500;
 const USERNAME_REGEX = /^[a-z0-9._-]+$/;
 
 const SUPER_ADMIN_SELECT = {
@@ -1184,6 +1185,333 @@ export const resetUserPassword = async (req, res, next) => {
     return res.status(200).json({
       success: true,
       data: { message: 'Password reset successfully.' },
+    });
+  } catch (err) {
+    return next(err);
+  }
+};
+
+// =====================================================================
+// User Access Selection (SUPER_ADMIN and ADMIN)
+// =====================================================================
+
+const parseAccessIdList = (raw, fieldName) => {
+  if (!Array.isArray(raw)) {
+    return { error: `${fieldName} must be an array of IDs.` };
+  }
+  if (raw.length > MAX_ACCESS_IDS) {
+    return { error: `A maximum of ${MAX_ACCESS_IDS} ${fieldName} is allowed.` };
+  }
+
+  const unique = [];
+  const seen = new Set();
+  for (const item of raw) {
+    const id = parsePositiveIntValue(item);
+    if (!id) {
+      return { error: `Each ID in ${fieldName} must be a positive integer.` };
+    }
+    if (!seen.has(id)) {
+      seen.add(id);
+      unique.push(id);
+    }
+  }
+
+  return { value: unique };
+};
+
+const loadUserAccess = async (client, userId, accessType, orgId) => {
+  if (accessType === 'ALL') {
+    return {
+      accessType: 'ALL',
+      places: [],
+      devices: [],
+    };
+  }
+
+  const [placeRows, deviceRows] = await Promise.all([
+    client.placeAccess.findMany({
+      where: {
+        userId,
+        place: {
+          orgId,
+          isActive: true,
+        },
+      },
+      orderBy: [{ place: { name: 'asc' } }, { placeId: 'asc' }],
+      select: {
+        place: {
+          select: {
+            id: true,
+            name: true,
+            type: true,
+          },
+        },
+      },
+    }),
+    client.deviceAccess.findMany({
+      where: {
+        userId,
+        device: {
+          status: 'ASSIGNED',
+          assignments: {
+            some: {
+              returnedAt: null,
+              orgId,
+              place: { isActive: true },
+            },
+          },
+        },
+      },
+      orderBy: [{ device: { serialNo: 'asc' } }, { deviceId: 'asc' }],
+      select: {
+        device: {
+          select: {
+            id: true,
+            name: true,
+            serialNo: true,
+            assignments: {
+              where: {
+                returnedAt: null,
+                orgId,
+                place: { isActive: true },
+              },
+              take: 1,
+              select: {
+                placeId: true,
+              },
+            },
+          },
+        },
+      },
+    }),
+  ]);
+
+  return {
+    accessType: 'SELECTED',
+    places: placeRows.map((row) => row.place),
+    devices: deviceRows.map((row) => ({
+      id: row.device.id,
+      name: row.device.name,
+      serialNo: row.device.serialNo,
+      placeId: row.device.assignments[0].placeId,
+    })),
+  };
+};
+
+export const getUserAccess = async (req, res, next) => {
+  try {
+    const id = parsePositiveIntParam(req.params.id);
+    if (!id) {
+      return res.status(400).json({ success: false, message: 'Invalid user ID.' });
+    }
+
+    const target = await prisma.user.findUnique({
+      where: { id },
+      select: {
+        id: true,
+        role: true,
+        orgId: true,
+        accessType: true,
+      },
+    });
+
+    if (!target) {
+      return res.status(404).json({ success: false, message: 'User not found.' });
+    }
+
+    if (req.user.role === 'ADMIN') {
+      const allowed =
+        target.role === 'USER' &&
+        target.orgId !== null &&
+        (await checkAdminOrgAccess(req.user, target.orgId));
+      if (!allowed) {
+        return res.status(404).json({ success: false, message: 'User not found.' });
+      }
+    }
+
+    if (target.role !== 'USER') {
+      return res.status(400).json({
+        success: false,
+        message: 'Only USER accounts have access settings.',
+      });
+    }
+
+    if (target.orgId === null) {
+      return res.status(400).json({
+        success: false,
+        message: 'User does not belong to an organization.',
+      });
+    }
+
+    const access = await loadUserAccess(prisma, target.id, target.accessType, target.orgId);
+    return res.status(200).json({ success: true, data: access });
+  } catch (err) {
+    return next(err);
+  }
+};
+
+export const putUserAccess = async (req, res, next) => {
+  try {
+    const id = parsePositiveIntParam(req.params.id);
+    if (!id) {
+      return res.status(400).json({ success: false, message: 'Invalid user ID.' });
+    }
+
+    if (!parsePlainObject(req.body)) {
+      return res.status(400).json({ success: false, message: 'Request body must be a JSON object.' });
+    }
+
+    const accessTypeParsed = parseAccessType(req.body.accessType, true);
+    if (accessTypeParsed.error) {
+      return res.status(400).json({ success: false, message: accessTypeParsed.error });
+    }
+    const nextAccessType = accessTypeParsed.value;
+
+    let placeIds = [];
+    let deviceIds = [];
+    if (nextAccessType === 'SELECTED') {
+      const placeIdsParsed = parseAccessIdList(req.body.placeIds, 'placeIds');
+      if (placeIdsParsed.error) {
+        return res.status(400).json({ success: false, message: placeIdsParsed.error });
+      }
+      placeIds = placeIdsParsed.value;
+
+      const deviceIdsParsed = parseAccessIdList(req.body.deviceIds, 'deviceIds');
+      if (deviceIdsParsed.error) {
+        return res.status(400).json({ success: false, message: deviceIdsParsed.error });
+      }
+      deviceIds = deviceIdsParsed.value;
+    }
+
+    const outcome = await prisma.$transaction(async (tx) => {
+      // Serialize concurrent PUT requests for the same user row.
+      await tx.$queryRaw`SELECT "id" FROM "User" WHERE "id" = ${id} FOR UPDATE`;
+
+      const target = await tx.user.findUnique({
+        where: { id },
+        select: { id: true, role: true, orgId: true },
+      });
+
+      if (!target) {
+        return { status: 404, message: 'User not found.' };
+      }
+
+      if (req.user.role === 'ADMIN') {
+        const allowed =
+          target.role === 'USER' &&
+          target.orgId !== null &&
+          (await checkAdminOrgAccess(req.user, target.orgId));
+        if (!allowed) {
+          return { status: 404, message: 'User not found.' };
+        }
+      }
+
+      if (target.role !== 'USER') {
+        return {
+          status: 400,
+          message: 'Only USER accounts have access settings.',
+        };
+      }
+
+      if (target.orgId === null) {
+        return {
+          status: 400,
+          message: 'User does not belong to an organization.',
+        };
+      }
+
+      if (nextAccessType === 'ALL') {
+        await tx.placeAccess.deleteMany({ where: { userId: id } });
+        await tx.deviceAccess.deleteMany({ where: { userId: id } });
+        await tx.user.update({
+          where: { id },
+          data: { accessType: 'ALL' },
+        });
+
+        return {
+          status: 200,
+          data: await loadUserAccess(tx, id, 'ALL', target.orgId),
+        };
+      }
+
+      if (placeIds.length > 0) {
+        const validPlaces = await tx.place.findMany({
+          where: {
+            id: { in: placeIds },
+            orgId: target.orgId,
+            isActive: true,
+          },
+          select: { id: true },
+        });
+
+        if (validPlaces.length !== placeIds.length) {
+          return {
+            status: 400,
+            message: 'One or more place IDs are invalid, inactive, or do not belong to the user organization.',
+          };
+        }
+      }
+
+      if (deviceIds.length > 0) {
+        const validDevices = await tx.device.findMany({
+          where: {
+            id: { in: deviceIds },
+            status: 'ASSIGNED',
+            assignments: {
+              some: {
+                returnedAt: null,
+                orgId: target.orgId,
+                place: { isActive: true },
+              },
+            },
+          },
+          select: { id: true },
+        });
+
+        if (validDevices.length !== deviceIds.length) {
+          return {
+            status: 400,
+            message: 'One or more device IDs are invalid or not currently assigned to this organization.',
+          };
+        }
+      }
+
+      await tx.placeAccess.deleteMany({ where: { userId: id } });
+      await tx.deviceAccess.deleteMany({ where: { userId: id } });
+
+      if (placeIds.length > 0) {
+        await tx.placeAccess.createMany({
+          data: placeIds.map((placeId) => ({ userId: id, placeId })),
+        });
+      }
+
+      if (deviceIds.length > 0) {
+        await tx.deviceAccess.createMany({
+          data: deviceIds.map((deviceId) => ({ userId: id, deviceId })),
+        });
+      }
+
+      await tx.user.update({
+        where: { id },
+        data: { accessType: 'SELECTED' },
+      });
+
+      return {
+        status: 200,
+        data: await loadUserAccess(tx, id, 'SELECTED', target.orgId),
+      };
+    });
+
+    if (outcome.status !== 200) {
+      return res.status(outcome.status).json({
+        success: false,
+        message: outcome.message,
+      });
+    }
+
+    return res.status(200).json({
+      success: true,
+      data: outcome.data,
     });
   } catch (err) {
     return next(err);
