@@ -45,6 +45,10 @@ export const requireAuth = async (req, res, next) => {
         orgId: true,
         isActive: true,
         passwordChangedAt: true,
+        emails: true,
+        mobile: true,
+        emailNotificationEnabled: true,
+        smsNotificationEnabled: true,
         org: {
           select: {
             id: true,

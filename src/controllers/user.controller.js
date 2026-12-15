@@ -7,7 +7,10 @@ import {
 
 const MAX_INT4 = 2147483647;
 const MAX_ACCESS_IDS = 500;
+const MAX_NOTIFICATION_EMAILS = 5;
 const USERNAME_REGEX = /^[a-z0-9._-]+$/;
+const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const MOBILE_ALLOWED_REGEX = /^\+?[\d\s-]+$/;
 
 const SUPER_ADMIN_SELECT = {
   id: true,
@@ -23,6 +26,10 @@ const SUPER_ADMIN_SELECT = {
 
 const ADMIN_SELECT = {
   ...SUPER_ADMIN_SELECT,
+  emails: true,
+  mobile: true,
+  emailNotificationEnabled: true,
+  smsNotificationEnabled: true,
   adminOrgs: {
     orderBy: { orgId: 'asc' },
     select: {
@@ -40,6 +47,10 @@ const ADMIN_SELECT = {
 const USER_SELECT = {
   ...SUPER_ADMIN_SELECT,
   accessType: true,
+  emails: true,
+  mobile: true,
+  emailNotificationEnabled: true,
+  smsNotificationEnabled: true,
   org: {
     select: {
       id: true,
@@ -55,6 +66,10 @@ const formatAdmin = (admin) => ({
   username: admin.username,
   role: admin.role,
   orgId: admin.orgId,
+  emails: admin.emails ?? [],
+  mobile: admin.mobile ?? null,
+  emailNotificationEnabled: Boolean(admin.emailNotificationEnabled),
+  smsNotificationEnabled: Boolean(admin.smsNotificationEnabled),
   isActive: admin.isActive,
   lastLoginAt: admin.lastLoginAt,
   createdAt: admin.createdAt,
@@ -123,6 +138,117 @@ const parseAccessType = (raw, required = false) => {
     return { error: 'accessType must be ALL or SELECTED.' };
   }
   return { value: raw };
+};
+
+const parseEmails = (raw) => {
+  if (!Array.isArray(raw)) {
+    return { error: 'emails must be an array of email addresses.' };
+  }
+  if (raw.length > 50) {
+    return { error: `A maximum of ${MAX_NOTIFICATION_EMAILS} emails is allowed.` };
+  }
+
+  const unique = [];
+  const seen = new Set();
+  for (const item of raw) {
+    if (typeof item !== 'string') {
+      return { error: 'Each email in emails must be a string.' };
+    }
+    const normalized = item.trim().toLowerCase();
+    if (!normalized || normalized.length > 254 || !EMAIL_REGEX.test(normalized)) {
+      return { error: 'One or more email addresses are invalid.' };
+    }
+    if (!seen.has(normalized)) {
+      seen.add(normalized);
+      unique.push(normalized);
+    }
+  }
+
+  if (unique.length > MAX_NOTIFICATION_EMAILS) {
+    return { error: `A maximum of ${MAX_NOTIFICATION_EMAILS} emails is allowed.` };
+  }
+
+  return { value: unique };
+};
+
+const parseMobile = (raw) => {
+  if (raw === null) {
+    return { value: null };
+  }
+  if (typeof raw !== 'string') {
+    return { error: 'Mobile number must be a string.' };
+  }
+  const trimmed = raw.trim();
+  if (trimmed === '') {
+    return { value: null };
+  }
+  if (!MOBILE_ALLOWED_REGEX.test(trimmed)) {
+    return { error: 'Mobile number must contain 10 to 15 digits with optional leading +.' };
+  }
+  const digitsOnly = trimmed.replace(/[+\s-]/g, '');
+  if (digitsOnly.length < 10 || digitsOnly.length > 15) {
+    return { error: 'Mobile number must contain 10 to 15 digits with optional leading +.' };
+  }
+  return { value: digitsOnly };
+};
+
+const parseNotificationFields = (body) => {
+  const data = {};
+
+  if (body.emails !== undefined) {
+    const emailsParsed = parseEmails(body.emails);
+    if (emailsParsed.error) {
+      return { error: emailsParsed.error };
+    }
+    data.emails = emailsParsed.value;
+  }
+
+  if (body.mobile !== undefined) {
+    const mobileParsed = parseMobile(body.mobile);
+    if (mobileParsed.error) {
+      return { error: mobileParsed.error };
+    }
+    data.mobile = mobileParsed.value;
+  }
+
+  if (body.emailNotificationEnabled !== undefined) {
+    if (typeof body.emailNotificationEnabled !== 'boolean') {
+      return { error: 'emailNotificationEnabled must be a boolean.' };
+    }
+    data.emailNotificationEnabled = body.emailNotificationEnabled;
+  }
+
+  if (body.smsNotificationEnabled !== undefined) {
+    if (typeof body.smsNotificationEnabled !== 'boolean') {
+      return { error: 'smsNotificationEnabled must be a boolean.' };
+    }
+    data.smsNotificationEnabled = body.smsNotificationEnabled;
+  }
+
+  return { data };
+};
+
+const validateMergedNotificationSettings = (incomingData, existing = {}) => {
+  const effectiveEmails =
+    incomingData.emails !== undefined ? incomingData.emails : (existing.emails ?? []);
+  const effectiveMobile =
+    incomingData.mobile !== undefined ? incomingData.mobile : (existing.mobile ?? null);
+  const effectiveEmailEnabled =
+    incomingData.emailNotificationEnabled !== undefined
+      ? incomingData.emailNotificationEnabled
+      : Boolean(existing.emailNotificationEnabled);
+  const effectiveSmsEnabled =
+    incomingData.smsNotificationEnabled !== undefined
+      ? incomingData.smsNotificationEnabled
+      : Boolean(existing.smsNotificationEnabled);
+
+  if (effectiveEmailEnabled && effectiveEmails.length === 0) {
+    return 'Add at least one email before enabling email notifications.';
+  }
+  if (effectiveSmsEnabled && !effectiveMobile) {
+    return 'Add a mobile number before enabling SMS notifications.';
+  }
+  return null;
 };
 
 const parseOrgIds = (raw, { allowEmpty }) => {
@@ -564,6 +690,15 @@ export const createAdmin = async (req, res, next) => {
       return res.status(400).json({ success: false, message: orgIdsParsed.error });
     }
 
+    const notifParsed = parseNotificationFields(req.body);
+    if (notifParsed.error) {
+      return res.status(400).json({ success: false, message: notifParsed.error });
+    }
+    const consistencyError = validateMergedNotificationSettings(notifParsed.data);
+    if (consistencyError) {
+      return res.status(400).json({ success: false, message: consistencyError });
+    }
+
     const orgIds = orgIdsParsed.value;
     const orgs = await prisma.organization.findMany({
       where: { id: { in: orgIds } },
@@ -597,6 +732,7 @@ export const createAdmin = async (req, res, next) => {
           password: passwordParsed.value,
           role: 'ADMIN',
           orgId: null,
+          ...notifParsed.data,
           createdById: req.user.id,
         },
         select: { id: true },
@@ -652,20 +788,38 @@ export const updateAdmin = async (req, res, next) => {
       data.username = usernameParsed.value;
     }
 
+    const notifParsed = parseNotificationFields(req.body);
+    if (notifParsed.error) {
+      return res.status(400).json({ success: false, message: notifParsed.error });
+    }
+    Object.assign(data, notifParsed.data);
+
     if (Object.keys(data).length === 0) {
       return res.status(400).json({
         success: false,
-        message: 'At least one editable field (name or username) is required.',
+        message: 'At least one editable field is required.',
       });
     }
 
     const existing = await prisma.user.findUnique({
       where: { id },
-      select: { id: true, role: true },
+      select: {
+        id: true,
+        role: true,
+        emails: true,
+        mobile: true,
+        emailNotificationEnabled: true,
+        smsNotificationEnabled: true,
+      },
     });
 
     if (!existing || existing.role !== 'ADMIN') {
       return res.status(404).json({ success: false, message: 'Admin not found.' });
+    }
+
+    const consistencyError = validateMergedNotificationSettings(data, existing);
+    if (consistencyError) {
+      return res.status(400).json({ success: false, message: consistencyError });
     }
 
     if (data.username !== undefined) {
@@ -942,6 +1096,15 @@ export const createUser = async (req, res, next) => {
       return res.status(400).json({ success: false, message: 'orgId must be a positive integer.' });
     }
 
+    const notifParsed = parseNotificationFields(req.body);
+    if (notifParsed.error) {
+      return res.status(400).json({ success: false, message: notifParsed.error });
+    }
+    const consistencyError = validateMergedNotificationSettings(notifParsed.data);
+    if (consistencyError) {
+      return res.status(400).json({ success: false, message: consistencyError });
+    }
+
     // ADMIN checks org assignment first; any unassigned orgId (existing or not) returns 404.
     if (req.user.role === 'ADMIN') {
       const allowed = await checkAdminOrgAccess(req.user, orgId);
@@ -979,6 +1142,7 @@ export const createUser = async (req, res, next) => {
         role: 'USER',
         orgId,
         accessType: 'SELECTED',
+        ...notifParsed.data,
         createdById: req.user.id,
       },
       select: USER_SELECT,
@@ -1021,16 +1185,30 @@ export const updateUser = async (req, res, next) => {
       data.username = usernameParsed.value;
     }
 
+    const notifParsed = parseNotificationFields(req.body);
+    if (notifParsed.error) {
+      return res.status(400).json({ success: false, message: notifParsed.error });
+    }
+    Object.assign(data, notifParsed.data);
+
     if (Object.keys(data).length === 0) {
       return res.status(400).json({
         success: false,
-        message: 'At least one editable field (name or username) is required.',
+        message: 'At least one editable field is required.',
       });
     }
 
     const existing = await prisma.user.findUnique({
       where: { id },
-      select: { id: true, role: true, orgId: true },
+      select: {
+        id: true,
+        role: true,
+        orgId: true,
+        emails: true,
+        mobile: true,
+        emailNotificationEnabled: true,
+        smsNotificationEnabled: true,
+      },
     });
 
     if (!existing || existing.role !== 'USER') {
@@ -1043,6 +1221,11 @@ export const updateUser = async (req, res, next) => {
       if (!allowed) {
         return res.status(404).json({ success: false, message: 'User not found.' });
       }
+    }
+
+    const consistencyError = validateMergedNotificationSettings(data, existing);
+    if (consistencyError) {
+      return res.status(400).json({ success: false, message: consistencyError });
     }
 
     if (data.username !== undefined) {

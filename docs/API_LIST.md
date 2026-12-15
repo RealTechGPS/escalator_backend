@@ -2,6 +2,33 @@
 
 Complete inventory of all HTTP endpoints implemented in `d:\escalator\backend\src`, derived directly from the route and controller source files.
 
+## Changes Since Last Version
+
+Summary of all endpoint changes since the 40-endpoint baseline used for the Word documentation (`SUPER_ADMIN` endpoints under `/api/super-admins` and `POST /api/auth/login`, `POST /api/auth/logout`, `PATCH /api/auth/password`, `GET /api/health`, `PATCH /api/organizations/:id/status`, `GET /api/users/:id/access`, `PUT /api/users/:id/access`, and `PATCH /api/users/:id/password` are unchanged):
+
+1. **Auth — `GET /api/auth/me`**
+   - Response `data` now includes notification settings: `emails` (`string[]`), `mobile` (`string | null`), `emailNotificationEnabled` (`boolean`), and `smsNotificationEnabled` (`boolean`).
+2. **Organizations — `GET /api/organizations/:id`, `POST /api/organizations`, `PATCH /api/organizations/:id`**
+   - Every returned `Place` object in `places[]` now includes `maintenanceSince` (`Date | null`).
+   - `underMaintenance` and `maintenanceSince` are hardware-managed via the MQTT microservice and are ignored if supplied on `POST /api/organizations` or `PATCH /api/organizations/:id`.
+   - Confirmed no hard delete endpoints exist for `Organization`, `Place`, `Device`, or `User` (deactivation uses `isActive: false` or device `RETURNED`/`RETIRED` flows).
+3. **Places — `GET /api/places`, `GET /api/places/:id`**
+   - Every returned `Place` object now includes `maintenanceSince` (`Date | null`).
+4. **Admins — `GET /api/admins`, `GET /api/admins/:id`, `POST /api/admins`, `PATCH /api/admins/:id`, `PUT /api/admins/:id/organizations`, `PATCH /api/admins/:id/status`**
+   - All 6 Admin endpoints now return `emails`, `mobile`, `emailNotificationEnabled`, and `smsNotificationEnabled`.
+   - `POST /api/admins` and `PATCH /api/admins/:id` accept and validate `emails` (string array, trimmed, lowercased, deduplicated, max 5 unique emails, max 50 raw entries), `mobile` (optional string or `null`, trimmed, optional leading `+` with spaces and dashes stripped, stored digits-only 10 to 15 digits, empty string becomes `null`; SMS gateway format verified when SMS is configured), `emailNotificationEnabled` (`boolean`), and `smsNotificationEnabled` (`boolean`).
+   - Merged notification consistency check rejects enabling email notifications with empty `emails` (`400` `"Add at least one email before enabling email notifications."`) or enabling SMS notifications with `null` `mobile` (`400` `"Add a mobile number before enabling SMS notifications."`).
+5. **Users — `GET /api/users`, `GET /api/users/:id`, `POST /api/users`, `PATCH /api/users/:id`, `PATCH /api/users/:id/status`**
+   - All 5 endpoints now return `emails`, `mobile`, `emailNotificationEnabled`, and `smsNotificationEnabled`.
+   - `POST /api/users` and `PATCH /api/users/:id` accept and validate the same notification fields and merged consistency rules as Admins.
+   - `PATCH /api/users/:id` empty-update `400` error message is `"At least one editable field is required."`.
+6. **Devices — All 9 endpoints (`GET /api/devices`, `GET /api/devices/:id`, `POST /api/devices`, `PATCH /api/devices/:id`, `POST /api/devices/:id/assign`, `POST /api/devices/:id/reassign`, `POST /api/devices/:id/return`, `POST /api/devices/return`, `PATCH /api/devices/:id/status`)**
+   - **`lastHealthAt` & `lastHealth`:** All 9 device responses now include `lastHealthAt` (`Date | null`) alongside `lastSeenAt` (`Date | null`). `lastHealth` (`Json | null`) is included ONLY in `GET /api/devices/:id` when called by `SUPER_ADMIN` (`ADMIN` never receives `lastHealth` or `streamUrl`).
+   - **`serialNo` validation (`POST /api/devices`, `PATCH /api/devices/:id`):** Explicitly trims `serialNo` and rejects empty strings, whitespace, `/`, `+`, and `#` (`400` `"Serial number cannot contain whitespace or the characters /, +, or #."`) before enforcing 3 to 64 characters (`/^[A-Za-z0-9._-]+$/`).
+   - **`serialNo` lock (`PATCH /api/devices/:id`):** Locks the device row with `SELECT ... FOR UPDATE` and blocks changing `serialNo` (`409` `"Cannot change serialNo after the device has been assigned or has alerts or commands."`) once the device has any `DeviceAssignment`, `Alert`, or `DeviceCommand` rows.
+
+---
+
 ## Global Conventions
 
 - **Base Prefix:** `/api` (mounted in `src/app.js` and `src/routes/index.js`).
@@ -68,12 +95,12 @@ Complete inventory of all HTTP endpoints implemented in `d:\escalator\backend\sr
 
 ### `GET /api/auth/me`
 - **Allowed Roles:** Authenticated (`SUPER_ADMIN`, `ADMIN`, `USER`)
-- **Purpose:** Return the currently authenticated user's profile.
+- **Purpose:** Return the currently authenticated user's profile and notification settings.
 - **Path / Query Params:** None
 - **Request Body:** None
 - **Success Response (`200`):**
-  - `SUPER_ADMIN` / `ADMIN`: `{ id, name, username, role, orgId }`
-  - `USER`: `{ id, name, username, role, orgId, org: { id, name } | null }`
+  - `SUPER_ADMIN` / `ADMIN`: `{ id, name, username, role, orgId, emails, mobile, emailNotificationEnabled, smsNotificationEnabled }`
+  - `USER`: `{ id, name, username, role, orgId, org: { id, name } | null, emails, mobile, emailNotificationEnabled, smsNotificationEnabled }`
 - **Error Responses:** `requireAuth` (`401`, `403`)
 
 ### `PATCH /api/auth/password`
@@ -122,7 +149,7 @@ Complete inventory of all HTTP endpoints implemented in `d:\escalator\backend\sr
 - **Query Params:** None
 - **Request Body:** None
 - **Success Response (`200`):**
-  `{ id, name, isActive, createdAt, updatedAt, counts: { places, users, admins, activeDevices }, places: [{ id, name, type, address, city, status, underMaintenance, isActive, createdAt, updatedAt, activeDevices }] }`
+  `{ id, name, isActive, createdAt, updatedAt, counts: { places, users, admins, activeDevices }, places: [{ id, name, type, address, city, status, underMaintenance, maintenanceSince, isActive, createdAt, updatedAt, activeDevices }] }`
   (`places` ordered active first `isActive desc`, then `name asc`, `id asc`; `counts.places` is total places)
 - **Error Responses:**
   - `400`: `"Invalid organization ID."`
@@ -141,9 +168,9 @@ Complete inventory of all HTTP endpoints implemented in `d:\escalator\backend\sr
     - `address` (string | null, optional, trimmed, max 200 chars; `""` becomes `null`)
     - `city` (string | null, optional, trimmed, max 200 chars; `""` becomes `null`)
     - `isActive` (boolean, optional; validated as boolean if present, always created as `true`)
-    - `id` must not be supplied on create; `status` and `underMaintenance` are ignored
+    - `id` must not be supplied on create; `status`, `underMaintenance`, and `maintenanceSince` are ignored
 - **Success Response (`201`):**
-  `{ id, name, isActive, createdAt, updatedAt, places: [{ id, name, type, address, city, status, underMaintenance, isActive, createdAt, updatedAt, activeDevices }] }`
+  `{ id, name, isActive, createdAt, updatedAt, places: [{ id, name, type, address, city, status, underMaintenance, maintenanceSince, isActive, createdAt, updatedAt, activeDevices }] }`
 - **Error Responses:**
   - `400`: `"Request body must be a JSON object."`, `"Organization name must be a string."`, `"Organization name must be between 2 and 100 characters."`, `"places must be an array."`, `"A maximum of 200 places is allowed per request."`, `"Each place must be a JSON object."`, `"Place id cannot be specified when creating an organization."`, `"Place name must be a string."`, `"Place name must be between 2 and 100 characters."`, `"Duplicate place names are not allowed in the same request."`, `"Place type must be LIFT or ESCALATOR."`, `"Place address must be a string."`, `"Place address must be at most 200 characters."`, `"Place city must be a string."`, `"Place city must be at most 200 characters."`, `"Place isActive must be a boolean."`
   - `409`: `"Organization name already exists."`, `"Place name already exists in this organization."` (also on `P2002`)
@@ -159,9 +186,9 @@ Complete inventory of all HTTP endpoints implemented in `d:\escalator\backend\sr
   - `places` (array, optional, max 200 items). Each item:
     - With `id` (positive 32-bit integer belonging to this org, no duplicate `id`s in request): updates any provided `name`, `type`, `address`, `city`, `isActive`
     - Without `id`: creates new active place (`name` and `type` required, `isActive` forced `true`)
-    - Omitted places remain untouched; `status` and `underMaintenance` are ignored
+    - Omitted places remain untouched; `status`, `underMaintenance`, and `maintenanceSince` are ignored
 - **Success Response (`200`):**
-  `{ id, name, isActive, createdAt, updatedAt, places: [{ id, name, type, address, city, status, underMaintenance, isActive, createdAt, updatedAt, activeDevices }] }`
+  `{ id, name, isActive, createdAt, updatedAt, places: [{ id, name, type, address, city, status, underMaintenance, maintenanceSince, isActive, createdAt, updatedAt, activeDevices }] }`
 - **Error Responses:**
   - `400`: `"Invalid organization ID."`, `"Request body must be a JSON object."`, `"At least one of name or places is required."`, `"Each place id must be a positive integer."`, `"Duplicate place id in request."`, `"Place does not belong to this organization."`, plus all org/place field validation errors from `POST /api/organizations`
   - `404`: `"Organization not found."`
@@ -198,7 +225,7 @@ Complete inventory of all HTTP endpoints implemented in `d:\escalator\backend\sr
   - `status` (optional `"active" | "inactive" | "all"`, default `"all"`, filters `isActive`)
 - **Request Body:** None
 - **Success Response (`200`):**
-  `{ items: [{ id, orgId, name, type, address, city, status, underMaintenance, isActive, createdAt, updatedAt, activeDevices, org: { id, name, isActive } }], pagination: { page, limit, total, totalPages } }`
+  `{ items: [{ id, orgId, name, type, address, city, status, underMaintenance, maintenanceSince, isActive, createdAt, updatedAt, activeDevices, org: { id, name, isActive } }], pagination: { page, limit, total, totalPages } }`
 - **Error Responses:**
   - `400`: `"Invalid page query parameter."`, `"Invalid limit query parameter (must be 1 to 100)."`, `"Invalid status query parameter (active, inactive, or all)."`, `"Invalid search query parameter."`, `"Invalid orgId query parameter."`, `"Invalid type query parameter (LIFT or ESCALATOR)."`
   - `404`: `"Organization not found."` (`ADMIN` filtering by unassigned `orgId`)
@@ -211,7 +238,7 @@ Complete inventory of all HTTP endpoints implemented in `d:\escalator\backend\sr
 - **Query Params:** None
 - **Request Body:** None
 - **Success Response (`200`):**
-  `{ id, orgId, name, type, address, city, status, underMaintenance, isActive, createdAt, updatedAt, activeDevices, org: { id, name, isActive } }`
+  `{ id, orgId, name, type, address, city, status, underMaintenance, maintenanceSince, isActive, createdAt, updatedAt, activeDevices, org: { id, name, isActive } }`
 - **Error Responses:**
   - `400`: `"Invalid place ID."`
   - `404`: `"Place not found."` (also when `ADMIN` is not assigned to the place's org)
@@ -302,7 +329,7 @@ Complete inventory of all HTTP endpoints implemented in `d:\escalator\backend\sr
 - **Query Params:** `page` (default `1`), `limit` (1..100, default `10`), `search` (`name` or `username`), `status` (`"active" | "inactive" | "all"`, default `"all"`)
 - **Request Body:** None
 - **Success Response (`200`):**
-  `{ items: [{ id, name, username, role, orgId, isActive, lastLoginAt, createdAt, updatedAt, organizations: [{ id, name, isActive }] }], pagination: { page, limit, total, totalPages } }`
+  `{ items: [{ id, name, username, role, orgId, emails, mobile, emailNotificationEnabled, smsNotificationEnabled, isActive, lastLoginAt, createdAt, updatedAt, organizations: [{ id, name, isActive }] }], pagination: { page, limit, total, totalPages } }`
 - **Error Responses:**
   - `400`: query validation errors (`page`, `limit`, `status`, `search`)
   - `requireAuth` (`401`, `403`), `requireRole` (`403`)
@@ -312,7 +339,7 @@ Complete inventory of all HTTP endpoints implemented in `d:\escalator\backend\sr
 - **Purpose:** Get one `ADMIN` account with assigned `organizations`.
 - **Path Params:** `id` (required positive 32-bit integer)
 - **Query / Request Body:** None
-- **Success Response (`200`):** `{ id, name, username, role, orgId, isActive, lastLoginAt, createdAt, updatedAt, organizations: [{ id, name, isActive }] }`
+- **Success Response (`200`):** `{ id, name, username, role, orgId, emails, mobile, emailNotificationEnabled, smsNotificationEnabled, isActive, lastLoginAt, createdAt, updatedAt, organizations: [{ id, name, isActive }] }`
 - **Error Responses:**
   - `400`: `"Invalid user ID."`
   - `404`: `"Admin not found."`
@@ -327,21 +354,25 @@ Complete inventory of all HTTP endpoints implemented in `d:\escalator\backend\sr
   - `username` (string, required, trimmed & lowercased, 3 to 30 chars, `/^[a-z0-9._-]+$/`)
   - `password` (string, required, 6 to 64 chars)
   - `orgIds` (array of positive 32-bit integers, required, non-empty, deduplicated)
-- **Success Response (`201`):** `{ id, name, username, role, orgId, isActive, lastLoginAt, createdAt, updatedAt, organizations: [{ id, name, isActive }] }`
+  - `emails` (string[], optional, default `[]`, raw array max 50 items, each trimmed & lowercased, valid emails max 254 chars, deduplicated case-insensitively, max 5 unique emails)
+  - `mobile` (string | null, optional, trimmed, optional leading `+` + spaces/dashes stripped, digits-only stored 10 to 15 digits, `""` becomes `null`; SMS gateway format is verified when SMS is configured)
+  - `emailNotificationEnabled` (boolean, optional, default `false`; requires non-empty `emails` when `true`)
+  - `smsNotificationEnabled` (boolean, optional, default `false`; requires non-null `mobile` when `true`)
+- **Success Response (`201`):** `{ id, name, username, role, orgId, emails, mobile, emailNotificationEnabled, smsNotificationEnabled, isActive, lastLoginAt, createdAt, updatedAt, organizations: [{ id, name, isActive }] }`
 - **Error Responses:**
-  - `400`: `"Request body must be a JSON object."`, name/username/password errors, `"orgIds must be an array of organization IDs."`, `"Each organization ID in orgIds must be a positive integer."`, `"At least one organization ID is required."`, `"One or more organization IDs do not exist."`, `"Cannot assign a deactivated organization to a new admin."`
+  - `400`: `"Request body must be a JSON object."`, name/username/password errors, `"orgIds must be an array of organization IDs."`, `"Each organization ID in orgIds must be a positive integer."`, `"At least one organization ID is required."`, `"One or more organization IDs do not exist."`, `"Cannot assign a deactivated organization to a new admin."`, `"emails must be an array of email addresses."`, `"Each email in emails must be a string."`, `"One or more email addresses are invalid."`, `"A maximum of 5 emails is allowed."`, `"Mobile number must be a string."`, `"Mobile number must contain 10 to 15 digits with optional leading +."`, `"emailNotificationEnabled must be a boolean."`, `"smsNotificationEnabled must be a boolean."`, `"Add at least one email before enabling email notifications."`, `"Add a mobile number before enabling SMS notifications."`
   - `409`: `"Username already taken."`
   - `requireAuth` (`401`, `403`), `requireRole` (`403`)
 
 ### `PATCH /api/admins/:id`
 - **Allowed Roles:** `SUPER_ADMIN`
-- **Purpose:** Update an `ADMIN` account's `name` and/or `username`.
+- **Purpose:** Update an `ADMIN` account's profile and notification fields.
 - **Path Params:** `id` (required positive 32-bit integer)
 - **Query Params:** None
-- **Request Body:** At least one of `name` (2..100 chars) or `username` (3..30 chars)
-- **Success Response (`200`):** `{ id, name, username, role, orgId, isActive, lastLoginAt, createdAt, updatedAt, organizations: [{ id, name, isActive }] }`
+- **Request Body:** At least one of `name`, `username`, `emails`, `mobile`, `emailNotificationEnabled`, or `smsNotificationEnabled` (validated against merged stored state)
+- **Success Response (`200`):** `{ id, name, username, role, orgId, emails, mobile, emailNotificationEnabled, smsNotificationEnabled, isActive, lastLoginAt, createdAt, updatedAt, organizations: [{ id, name, isActive }] }`
 - **Error Responses:**
-  - `400`: `"Invalid user ID."`, `"Request body must be a JSON object."`, `"At least one editable field (name or username) is required."`, name/username errors
+  - `400`: `"Invalid user ID."`, `"Request body must be a JSON object."`, `"At least one editable field is required."`, name/username/notification validation errors and merged consistency errors
   - `404`: `"Admin not found."`
   - `409`: `"Username already taken."`
   - `requireAuth` (`401`, `403`), `requireRole` (`403`)
@@ -353,7 +384,7 @@ Complete inventory of all HTTP endpoints implemented in `d:\escalator\backend\sr
 - **Query Params:** None
 - **Request Body:**
   - `orgIds` (array of positive 32-bit integers, required, deduplicated, empty `[]` allowed)
-- **Success Response (`200`):** `{ id, name, username, role, orgId, isActive, lastLoginAt, createdAt, updatedAt, organizations: [{ id, name, isActive }] }`
+- **Success Response (`200`):** `{ id, name, username, role, orgId, emails, mobile, emailNotificationEnabled, smsNotificationEnabled, isActive, lastLoginAt, createdAt, updatedAt, organizations: [{ id, name, isActive }] }`
 - **Error Responses:**
   - `400`: `"Invalid user ID."`, `"Request body must be a JSON object."`, `"orgIds must be an array of organization IDs."`, `"Each organization ID in orgIds must be a positive integer."`, `"One or more organization IDs do not exist."`, `"Cannot newly assign a deactivated organization to an admin."` (already-assigned inactive orgs may be kept)
   - `404`: `"Admin not found."`
@@ -366,7 +397,7 @@ Complete inventory of all HTTP endpoints implemented in `d:\escalator\backend\sr
 - **Query Params:** None
 - **Request Body:**
   - `isActive` (boolean, required)
-- **Success Response (`200`):** `{ id, name, username, role, orgId, isActive, lastLoginAt, createdAt, updatedAt, organizations: [{ id, name, isActive }] }`
+- **Success Response (`200`):** `{ id, name, username, role, orgId, emails, mobile, emailNotificationEnabled, smsNotificationEnabled, isActive, lastLoginAt, createdAt, updatedAt, organizations: [{ id, name, isActive }] }`
 - **Error Responses:**
   - `400`: `"Invalid user ID."`, `"isActive must be a boolean."`
   - `403`: `"Cannot deactivate your own account."` (plus `requireAuth`/`requireRole`)
@@ -385,7 +416,7 @@ Complete inventory of all HTTP endpoints implemented in `d:\escalator\backend\sr
   - `orgId` (optional positive 32-bit integer string)
 - **Request Body:** None
 - **Success Response (`200`):**
-  `{ items: [{ id, name, username, role, orgId, accessType, isActive, lastLoginAt, createdAt, updatedAt, org: { id, name, isActive } }], pagination: { page, limit, total, totalPages } }`
+  `{ items: [{ id, name, username, role, orgId, accessType, emails, mobile, emailNotificationEnabled, smsNotificationEnabled, isActive, lastLoginAt, createdAt, updatedAt, org: { id, name, isActive } }], pagination: { page, limit, total, totalPages } }`
 - **Error Responses:**
   - `400`: query validation errors (`page`, `limit`, `status`, `search`, `orgId`)
   - `404`: `"Organization not found."` (`ADMIN` filtering by unassigned `orgId`)
@@ -425,10 +456,10 @@ Complete inventory of all HTTP endpoints implemented in `d:\escalator\backend\sr
 - **Purpose:** Get one `USER` account by ID.
 - **Path Params:** `id` (required positive 32-bit integer)
 - **Query / Request Body:** None
-- **Success Response (`200`):** `{ id, name, username, role, orgId, accessType, isActive, lastLoginAt, createdAt, updatedAt, org: { id, name, isActive } }`
+- **Success Response (`200`):** `{ id, name, username, role, orgId, accessType, emails, mobile, emailNotificationEnabled, smsNotificationEnabled, isActive, lastLoginAt, createdAt, updatedAt, org: { id, name, isActive } }`
 - **Error Responses:**
   - `400`: `"Invalid user ID."`
-  - `404`: `"User not found."`
+  - `404`: `"User not found."` (also when `ADMIN` targets non-`USER` or out-of-scope `USER`)
   - `requireAuth` (`401`, `403`), `requireRole` (`403`)
 
 ### `POST /api/users`
@@ -440,25 +471,33 @@ Complete inventory of all HTTP endpoints implemented in `d:\escalator\backend\sr
   - `username` (string, required, trimmed & lowercased, 3 to 30 chars, `/^[a-z0-9._-]+$/`)
   - `password` (string, required, 6 to 64 chars)
   - `orgId` (positive 32-bit integer, required, immutable after create)
-- **Success Response (`201`):** `{ id, name, username, role, orgId, accessType, isActive, lastLoginAt, createdAt, updatedAt, org: { id, name, isActive } }`
+  - `emails` (string[], optional, default `[]`, raw array max 50 items, trimmed & lowercased, valid emails max 254 chars, deduplicated case-insensitively, max 5 unique emails)
+  - `mobile` (string | null, optional, trimmed, optional leading `+` + spaces/dashes stripped, digits-only stored 10 to 15 digits, `""` becomes `null`; SMS gateway format is verified when SMS is configured)
+  - `emailNotificationEnabled` (boolean, optional, default `false`; requires non-empty `emails` when `true`)
+  - `smsNotificationEnabled` (boolean, optional, default `false`; requires non-null `mobile` when `true`)
+- **Success Response (`201`):** `{ id, name, username, role, orgId, accessType, emails, mobile, emailNotificationEnabled, smsNotificationEnabled, isActive, lastLoginAt, createdAt, updatedAt, org: { id, name, isActive } }`
 - **Error Responses:**
-  - `400`: `"Request body must be a JSON object."`, name/username/password errors, `"orgId must be a positive integer."`, `"Organization does not exist."`, `"Cannot create user in a deactivated organization."`
+  - `400`: `"Request body must be a JSON object."`, name/username/password errors, `"orgId must be a positive integer."`, `"Organization does not exist."`, `"Cannot create user in a deactivated organization."`, email/mobile/notification errors (same as `POST /api/admins`)
   - `404`: `"Organization not found."` (`ADMIN` passing unassigned `orgId`)
   - `409`: `"Username already taken."`
   - `requireAuth` (`401`, `403`), `requireRole` (`403`)
 
 ### `PATCH /api/users/:id`
 - **Allowed Roles:** `SUPER_ADMIN`, `ADMIN` (`ADMIN` scoped to `AdminOrg`)
-- **Purpose:** Update a `USER` account's `name` and/or `username`.
+- **Purpose:** Update a `USER` account's profile and notification settings.
 - **Path Params:** `id` (required positive 32-bit integer)
 - **Query Params:** None
 - **Request Body:** At least one required (access is managed via `PUT /api/users/:id/access`):
   - `name` (string, optional, trimmed, 2 to 100 chars)
   - `username` (string, optional, trimmed & lowercased, 3 to 30 chars)
-- **Success Response (`200`):** `{ id, name, username, role, orgId, accessType, isActive, lastLoginAt, createdAt, updatedAt, org: { id, name, isActive } }`
+  - `emails` (string[], optional, max 5 unique emails)
+  - `mobile` (string | null, optional, 10 to 15 digits stored)
+  - `emailNotificationEnabled` (boolean, optional, validated against merged `emails`)
+  - `smsNotificationEnabled` (boolean, optional, validated against merged `mobile`)
+- **Success Response (`200`):** `{ id, name, username, role, orgId, accessType, emails, mobile, emailNotificationEnabled, smsNotificationEnabled, isActive, lastLoginAt, createdAt, updatedAt, org: { id, name, isActive } }`
 - **Error Responses:**
-  - `400`: `"Invalid user ID."`, `"Request body must be a JSON object."`, `"At least one editable field (name or username) is required."`, name/username errors
-  - `404`: `"User not found."`
+  - `400`: `"Invalid user ID."`, `"Request body must be a JSON object."`, `"At least one editable field is required."`, name/username/notification validation errors and merged consistency errors
+  - `404`: `"User not found."` (also when `ADMIN` targets non-`USER` or out-of-scope `USER`)
   - `409`: `"Username already taken."`
   - `requireAuth` (`401`, `403`), `requireRole` (`403`)
 
@@ -469,11 +508,11 @@ Complete inventory of all HTTP endpoints implemented in `d:\escalator\backend\sr
 - **Query Params:** None
 - **Request Body:**
   - `isActive` (boolean, required)
-- **Success Response (`200`):** `{ id, name, username, role, orgId, accessType, isActive, lastLoginAt, createdAt, updatedAt, org: { id, name, isActive } }`
+- **Success Response (`200`):** `{ id, name, username, role, orgId, accessType, emails, mobile, emailNotificationEnabled, smsNotificationEnabled, isActive, lastLoginAt, createdAt, updatedAt, org: { id, name, isActive } }`
 - **Error Responses:**
   - `400`: `"Invalid user ID."`, `"isActive must be a boolean."`
   - `403`: `"Cannot deactivate your own account."` (plus `requireAuth`/`requireRole`)
-  - `404`: `"User not found."`
+  - `404`: `"User not found."` (also when `ADMIN` targets non-`USER` or out-of-scope `USER`)
 
 ### `PATCH /api/users/:id/password`
 - **Allowed Roles:** `SUPER_ADMIN`, `ADMIN` (`SUPER_ADMIN` can reset any other account; `ADMIN` can reset only `USER` accounts in `AdminOrg`)
@@ -486,7 +525,7 @@ Complete inventory of all HTTP endpoints implemented in `d:\escalator\backend\sr
 - **Error Responses:**
   - `400`: `"Invalid user ID."`, `"Request body must be a JSON object."`, `"Password must be a string between 6 and 64 characters."`
   - `403`: `"Cannot reset your own password. Use change password instead."` (plus `requireAuth`/`requireRole`)
-  - `404`: `"Account not found."`
+  - `404`: `"Account not found."` (also when `ADMIN` targets non-`USER` or out-of-scope `USER`)
 
 ---
 
@@ -505,8 +544,8 @@ Complete inventory of all HTTP endpoints implemented in `d:\escalator\backend\sr
   - `placeId` (optional positive 32-bit integer string; active assignment place)
 - **Request Body:** None
 - **Success Response (`200`):**
-  - `SUPER_ADMIN`: `{ items: [{ id, serialNo, name, status, hasMic, lastSeenAt, createdAt, updatedAt, streamUrl, currentAssignment }], pagination: { page, limit, total, totalPages } }`
-  - `ADMIN`: same items without `streamUrl`; `currentAssignment` is `{ id, assignedAt, org: { id, name }, place: { id, name, type } } | null`
+  - `SUPER_ADMIN`: `{ items: [{ id, serialNo, name, status, hasMic, lastSeenAt, lastHealthAt, createdAt, updatedAt, streamUrl, currentAssignment }], pagination: { page, limit, total, totalPages } }`
+  - `ADMIN`: same items without `streamUrl`; neither role receives `lastHealth` on the list endpoint (`currentAssignment` is `{ id, assignedAt, org: { id, name }, place: { id, name, type } } | null`; passing a non-`ASSIGNED` `status` filter as `ADMIN` yields empty `items`)
 - **Error Responses:**
   - `400`: `"Invalid page query parameter."`, `"Invalid limit query parameter (must be 1 to 100)."`, `"Invalid status query parameter."`, `"Invalid search query parameter."`, `"Invalid orgId query parameter."`, `"Invalid placeId query parameter."`
   - `404`: `"Organization not found."` (`ADMIN` with unassigned `orgId`), `"Place not found."` (`ADMIN` with missing or unassigned `placeId`)
@@ -520,7 +559,7 @@ Complete inventory of all HTTP endpoints implemented in `d:\escalator\backend\sr
   - `deviceIds` (array of positive 32-bit integers, required, 1 to 100 items, deduplicated)
   - `reason` (string | null, optional, trimmed, max 500 chars; `""` becomes `null`)
 - **Success Response (`200`):**
-  `{ returnedCount, items: [{ id, serialNo, name, status, hasMic, lastSeenAt, createdAt, updatedAt, streamUrl, currentAssignment: null }] }`
+  `{ returnedCount, items: [{ id, serialNo, name, status, hasMic, lastSeenAt, lastHealthAt, createdAt, updatedAt, streamUrl, currentAssignment: null }] }`
 - **Error Responses:**
   - `400`: `"Request body must be a JSON object."`, `"deviceIds must be an array of device IDs."`, `"At least one device ID is required."`, `"A maximum of 100 device IDs is allowed per request."`, `"Each device ID in deviceIds must be a positive integer."`, `"Return reason must be a string."`, `"Return reason must be at most 500 characters."`
   - `404`: `"One or more devices not found."`
@@ -532,7 +571,7 @@ Complete inventory of all HTTP endpoints implemented in `d:\escalator\backend\sr
 - **Purpose:** Create a device as `IN_STOCK`, or create and assign it to an active `Place` as `ASSIGNED` in one transaction.
 - **Path / Query Params:** None
 - **Request Body:**
-  - `serialNo` (string, required, trimmed, 3 to 64 chars, `/^[A-Za-z0-9._-]+$/`, case-insensitively unique)
+  - `serialNo` (string, required, trimmed, non-empty, rejects whitespace, `/`, `+`, `#`, 3 to 64 chars `/^[A-Za-z0-9._-]+$/`, case-insensitively unique)
   - `name` (string | null, optional, trimmed, max 100 chars; `""` becomes `null`)
   - `streamUrl` (string | null, optional, trimmed, max 500 chars, valid URL with `http`, `https`, `rtsp`, `rtsps`, `rtmp`, or `rtmps` and non-empty hostname; `""` becomes `null`)
   - `hasMic` (boolean, optional, default `false`)
@@ -540,21 +579,21 @@ Complete inventory of all HTTP endpoints implemented in `d:\escalator\backend\sr
   - `orgId` (positive 32-bit integer, optional; rejected if `placeId` omitted, must match `place.orgId` if both given)
   - `status` and `lastSeenAt` are ignored
 - **Success Response (`201`):**
-  `{ id, serialNo, name, status, hasMic, lastSeenAt, createdAt, updatedAt, streamUrl, currentAssignment }`
+  `{ id, serialNo, name, status, hasMic, lastSeenAt, lastHealthAt, createdAt, updatedAt, streamUrl, currentAssignment }`
 - **Error Responses:**
-  - `400`: `"Request body must be a JSON object."`, serial/name/streamUrl/hasMic/orgId/placeId errors, `"orgId cannot be specified without placeId."`, `"orgId does not match the place organization."`, `"Place and its organization must be active."`
+  - `400`: `"Request body must be a JSON object."`, `"Serial number must be a string."`, `"Serial number is required."`, `"Serial number cannot contain whitespace or the characters /, +, or #."`, `"Serial number must be 3 to 64 characters using only letters, numbers, ., _, or -."`, `"Device name must be a string."`, `"Device name must be at most 100 characters."`, `"streamUrl must be a string."`, `"streamUrl must be at most 500 characters."`, `"streamUrl must be a valid URL."`, `"streamUrl must use http, https, rtsp, rtsps, rtmp, or rtmps."`, `"hasMic must be a boolean."`, `"orgId must be a positive integer."`, `"placeId must be a positive integer."`, `"orgId cannot be specified without placeId."`, `"orgId does not match the place organization."`, `"Place and its organization must be active."`
   - `404`: `"Place not found."`
   - `409`: `"Serial number already exists."`
   - `requireAuth` (`401`, `403`), `requireRole` (`403`)
 
 ### `GET /api/devices/:id`
 - **Allowed Roles:** `SUPER_ADMIN`, `ADMIN` (`ADMIN` limited to `ASSIGNED` devices in `AdminOrg`)
-- **Purpose:** Get device details; `SUPER_ADMIN` receives `streamUrl` and `assignments` history, while `ADMIN` receives only `currentAssignment`.
+- **Purpose:** Get device details; `SUPER_ADMIN` receives `streamUrl`, `lastHealth`, and `assignments` history, while `ADMIN` receives `lastHealthAt` and `currentAssignment` only.
 - **Path Params:** `id` (required positive 32-bit integer)
 - **Query / Request Body:** None
 - **Success Response (`200`):**
-  - `SUPER_ADMIN`: `{ id, serialNo, name, status, hasMic, lastSeenAt, createdAt, updatedAt, streamUrl, currentAssignment, assignments: [{ id, assignedAt, returnedAt, returnReason, org: { id, name }, place: { id, name, type } }] }`
-  - `ADMIN`: `{ id, serialNo, name, status, hasMic, lastSeenAt, createdAt, updatedAt, currentAssignment }` (no `streamUrl`, no `assignments`)
+  - `SUPER_ADMIN`: `{ id, serialNo, name, status, hasMic, lastSeenAt, lastHealthAt, createdAt, updatedAt, lastHealth, streamUrl, currentAssignment, assignments: [{ id, assignedAt, returnedAt, returnReason, org: { id, name }, place: { id, name, type } }] }`
+  - `ADMIN`: `{ id, serialNo, name, status, hasMic, lastSeenAt, lastHealthAt, createdAt, updatedAt, currentAssignment }` (no `lastHealth`, no `streamUrl`, no `assignments`)
 - **Error Responses:**
   - `400`: `"Invalid device ID."`
   - `404`: `"Device not found."` (also when `ADMIN` requests non-`ASSIGNED` or out-of-scope device)
@@ -562,20 +601,20 @@ Complete inventory of all HTTP endpoints implemented in `d:\escalator\backend\sr
 
 ### `PATCH /api/devices/:id`
 - **Allowed Roles:** `SUPER_ADMIN`
-- **Purpose:** Edit `serialNo` (allowed at any status), `name`, `streamUrl`, and/or `hasMic`.
+- **Purpose:** Edit `serialNo` (locked via `FOR UPDATE` once device has assignments, alerts, or commands; resending identical `serialNo` is permitted, and case-only edits are permitted while unlocked), `name`, `streamUrl`, and/or `hasMic`.
 - **Path Params:** `id` (required positive 32-bit integer)
 - **Query Params:** None
 - **Request Body:** At least one required (`status` and `lastSeenAt` ignored):
-  - `serialNo` (string, optional, trimmed, 3 to 64 chars, `/^[A-Za-z0-9._-]+$/`)
+  - `serialNo` (string, optional, trimmed, rejects empty, whitespace, `/`, `+`, `#`, 3 to 64 chars `/^[A-Za-z0-9._-]+$/`)
   - `name` (string | null, optional, trimmed, max 100 chars; `""` -> `null`)
   - `streamUrl` (string | null, optional, trimmed, max 500 chars, allowed URL scheme; `""` -> `null`)
   - `hasMic` (boolean, optional)
 - **Success Response (`200`):**
-  `{ id, serialNo, name, status, hasMic, lastSeenAt, createdAt, updatedAt, streamUrl, currentAssignment }`
+  `{ id, serialNo, name, status, hasMic, lastSeenAt, lastHealthAt, createdAt, updatedAt, streamUrl, currentAssignment }`
 - **Error Responses:**
-  - `400`: `"Invalid device ID."`, `"Request body must be a JSON object."`, `"At least one editable field (serialNo, name, streamUrl, or hasMic) is required."`, field validation errors
+  - `400`: `"Invalid device ID."`, `"Request body must be a JSON object."`, `"At least one editable field (serialNo, name, streamUrl, or hasMic) is required."`, field validation errors (same `serialNo`, `name`, `streamUrl`, and `hasMic` messages as `POST /api/devices`)
   - `404`: `"Device not found."`
-  - `409`: `"Serial number already exists."`
+  - `409`: `"Serial number already exists."`, `"Cannot change serialNo after the device has been assigned or has alerts or commands."`
   - `requireAuth` (`401`, `403`), `requireRole` (`403`)
 
 ### `POST /api/devices/:id/assign`
@@ -586,7 +625,7 @@ Complete inventory of all HTTP endpoints implemented in `d:\escalator\backend\sr
 - **Request Body:**
   - `placeId` (positive 32-bit integer, required)
 - **Success Response (`200`):**
-  `{ id, serialNo, name, status, hasMic, lastSeenAt, createdAt, updatedAt, streamUrl, currentAssignment }`
+  `{ id, serialNo, name, status, hasMic, lastSeenAt, lastHealthAt, createdAt, updatedAt, streamUrl, currentAssignment }`
 - **Error Responses:**
   - `400`: `"Invalid device ID."`, `"Request body must be a JSON object."`, `"placeId must be a positive integer."`, `"Place and its organization must be active."`
   - `404`: `"Device not found."`, `"Place not found."`
@@ -601,7 +640,7 @@ Complete inventory of all HTTP endpoints implemented in `d:\escalator\backend\sr
 - **Request Body:**
   - `placeId` (positive 32-bit integer, required, must differ from current `placeId`)
 - **Success Response (`200`):**
-  `{ id, serialNo, name, status, hasMic, lastSeenAt, createdAt, updatedAt, streamUrl, currentAssignment }`
+  `{ id, serialNo, name, status, hasMic, lastSeenAt, lastHealthAt, createdAt, updatedAt, streamUrl, currentAssignment }`
 - **Error Responses:**
   - `400`: `"Invalid device ID."`, `"Request body must be a JSON object."`, `"placeId must be a positive integer."`, `"Device is already assigned to this location."`, `"Place and its organization must be active."`
   - `404`: `"Device not found."`, `"Place not found."`
@@ -616,7 +655,7 @@ Complete inventory of all HTTP endpoints implemented in `d:\escalator\backend\sr
 - **Request Body:** Optional (omitted body treated as `{}`):
   - `reason` (string | null, optional, trimmed, max 500 chars; `""` becomes `null`)
 - **Success Response (`200`):**
-  `{ id, serialNo, name, status, hasMic, lastSeenAt, createdAt, updatedAt, streamUrl, currentAssignment: null }`
+  `{ id, serialNo, name, status, hasMic, lastSeenAt, lastHealthAt, createdAt, updatedAt, streamUrl, currentAssignment: null }`
 - **Error Responses:**
   - `400`: `"Invalid device ID."`, `"Request body must be a JSON object."`, `"Return reason must be a string."`, `"Return reason must be at most 500 characters."`
   - `404`: `"Device not found."`
@@ -631,7 +670,7 @@ Complete inventory of all HTTP endpoints implemented in `d:\escalator\backend\sr
 - **Request Body:**
   - `status` (`"IN_STOCK" | "ASSIGNED" | "RETURNED" | "FAULTY" | "RETIRED"`, required)
 - **Success Response (`200`):**
-  `{ id, serialNo, name, status, hasMic, lastSeenAt, createdAt, updatedAt, streamUrl, currentAssignment }`
+  `{ id, serialNo, name, status, hasMic, lastSeenAt, lastHealthAt, createdAt, updatedAt, streamUrl, currentAssignment }`
 - **Error Responses:**
   - `400`: `"Invalid device ID."`, `"status must be a valid DeviceStatus."`
   - `404`: `"Device not found."`
@@ -645,7 +684,7 @@ Complete inventory of all HTTP endpoints implemented in `d:\escalator\backend\sr
 ### 1. ADMIN Reduced View of Devices (`src/controllers/device.controller.js`)
 - `GET /api/devices` and `GET /api/devices/:id` restrict `ADMIN` callers to devices with `status: "ASSIGNED"` whose open assignment (`returnedAt: null`) belongs to an organization in their `AdminOrg` rows.
 - Out-of-scope or non-`ASSIGNED` devices (and out-of-scope `orgId` or `placeId` query filters) return `404`. An `ADMIN` with zero `AdminOrg` rows and no `orgId`/`placeId` filter receives `200` with an empty list.
-- `ADMIN` responses omit both `streamUrl` and `assignments` history.
+- `ADMIN` responses omit `streamUrl`, `lastHealth`, and `assignments` history (`lastSeenAt` and `lastHealthAt` remain visible).
 
 ### 2. Last-Active-Super-Admin Guard (`src/controllers/user.controller.js`)
 - `PATCH /api/super-admins/:id/status` blocks self-deactivation (`403` `"Cannot deactivate your own account."`).

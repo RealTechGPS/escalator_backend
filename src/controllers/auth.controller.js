@@ -9,7 +9,7 @@ const cookieOptions = () => ({
   path: '/',
 });
 
-const formatUser = (user) => {
+const formatUser = (user, { includeNotifications = false } = {}) => {
   const payload = {
     id: user.id,
     name: user.name,
@@ -22,6 +22,13 @@ const formatUser = (user) => {
     payload.org = user.org
       ? { id: user.org.id, name: user.org.name }
       : null;
+  }
+
+  if (includeNotifications) {
+    payload.emails = user.emails ?? [];
+    payload.mobile = user.mobile ?? null;
+    payload.emailNotificationEnabled = Boolean(user.emailNotificationEnabled);
+    payload.smsNotificationEnabled = Boolean(user.smsNotificationEnabled);
   }
 
   return payload;
@@ -130,7 +137,7 @@ export const logout = (req, res) => {
 export const me = (req, res) => {
   return res.status(200).json({
     success: true,
-    data: formatUser(req.user),
+    data: formatUser(req.user, { includeNotifications: true }),
   });
 };
 

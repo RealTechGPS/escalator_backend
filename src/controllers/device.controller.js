@@ -48,6 +48,8 @@ const DEVICE_SELECT = {
   streamUrl: true,
   hasMic: true,
   lastSeenAt: true,
+  lastHealth: true,
+  lastHealthAt: true,
   createdAt: true,
   updatedAt: true,
   assignments: {
@@ -63,7 +65,7 @@ const formatAssignmentSummary = (assignment) => ({
   place: assignment.place,
 });
 
-const formatDevice = (device, { includeStreamUrl, includeHistory }) => {
+const formatDevice = (device, { includeStreamUrl, includeHistory, includeHealth = false }) => {
   const active = (device.assignments || []).find((entry) => entry.returnedAt === null) || null;
   const payload = {
     id: device.id,
@@ -72,9 +74,14 @@ const formatDevice = (device, { includeStreamUrl, includeHistory }) => {
     status: device.status,
     hasMic: device.hasMic,
     lastSeenAt: device.lastSeenAt,
+    lastHealthAt: device.lastHealthAt,
     createdAt: device.createdAt,
     updatedAt: device.updatedAt,
   };
+
+  if (includeHealth) {
+    payload.lastHealth = device.lastHealth;
+  }
 
   if (includeStreamUrl) {
     payload.streamUrl = device.streamUrl;
@@ -119,6 +126,12 @@ const parseSerialNo = (raw) => {
     return { error: 'Serial number must be a string.' };
   }
   const trimmed = raw.trim();
+  if (trimmed === '') {
+    return { error: 'Serial number is required.' };
+  }
+  if (/[\s/+#]/.test(trimmed)) {
+    return { error: 'Serial number cannot contain whitespace or the characters /, +, or #.' };
+  }
   if (trimmed.length < 3 || trimmed.length > 64 || !SERIAL_NO_REGEX.test(trimmed)) {
     return {
       error: 'Serial number must be 3 to 64 characters using only letters, numbers, ., _, or -.',
@@ -434,13 +447,13 @@ export const getDeviceById = async (req, res, next) => {
 
       return res.status(200).json({
         success: true,
-        data: formatDevice(device, { includeStreamUrl: false, includeHistory: false }),
+        data: formatDevice(device, { includeStreamUrl: false, includeHistory: false, includeHealth: false }),
       });
     }
 
     return res.status(200).json({
       success: true,
-      data: formatDevice(device, { includeStreamUrl: true, includeHistory: true }),
+      data: formatDevice(device, { includeStreamUrl: true, includeHistory: true, includeHealth: true }),
     });
   } catch (err) {
     return next(err);
@@ -703,37 +716,68 @@ export const updateDevice = async (req, res, next) => {
       });
     }
 
-    const existing = await prisma.device.findUnique({
-      where: { id: deviceId },
-      select: { id: true },
+    const outcome = await prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT "id" FROM "Device" WHERE "id" = ${deviceId} FOR UPDATE`;
+
+      const existing = await tx.device.findUnique({
+        where: { id: deviceId },
+        select: {
+          id: true,
+          serialNo: true,
+          _count: {
+            select: {
+              assignments: true,
+              alerts: true,
+              commands: true,
+            },
+          },
+        },
+      });
+
+      if (!existing) {
+        return { status: 404, message: 'Device not found.' };
+      }
+
+      if (data.serialNo !== undefined && data.serialNo !== existing.serialNo) {
+        if (
+          existing._count.assignments > 0 ||
+          existing._count.alerts > 0 ||
+          existing._count.commands > 0
+        ) {
+          return {
+            status: 409,
+            message: 'Cannot change serialNo after the device has been assigned or has alerts or commands.',
+          };
+        }
+
+        const duplicate = await findDuplicateSerialNo(tx, data.serialNo, deviceId);
+        if (duplicate) {
+          return { status: 409, message: 'Serial number already exists.' };
+        }
+      }
+
+      const updated = await tx.device.update({
+        where: { id: deviceId },
+        data,
+        select: DEVICE_SELECT,
+      });
+
+      return {
+        status: 200,
+        data: formatDevice(updated, { includeStreamUrl: true, includeHistory: false }),
+      };
     });
 
-    if (!existing) {
-      return res.status(404).json({
+    if (outcome.status !== 200) {
+      return res.status(outcome.status).json({
         success: false,
-        message: 'Device not found.',
+        message: outcome.message,
       });
     }
 
-    if (data.serialNo !== undefined) {
-      const duplicate = await findDuplicateSerialNo(prisma, data.serialNo, deviceId);
-      if (duplicate) {
-        return res.status(409).json({
-          success: false,
-          message: 'Serial number already exists.',
-        });
-      }
-    }
-
-    const updated = await prisma.device.update({
-      where: { id: deviceId },
-      data,
-      select: DEVICE_SELECT,
-    });
-
     return res.status(200).json({
       success: true,
-      data: formatDevice(updated, { includeStreamUrl: true, includeHistory: false }),
+      data: outcome.data,
     });
   } catch (err) {
     if (isUniqueViolation(err)) {
