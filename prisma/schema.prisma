@@ -68,6 +68,14 @@ model User {
   placeAccess  PlaceAccess[]
   deviceAccess DeviceAccess[]
   acknowledged Alert[]
+  deviceCommands DeviceCommand[]
+
+  // Alert notifications only (never used to sign in). Channels with no data are skipped.
+  emails                   String[] @default([]) // addresses for alert emails
+  mobile                   String?               // number for alert SMS
+  emailNotificationEnabled Boolean  @default(false)
+  smsNotificationEnabled   Boolean  @default(false)
+  fcmTokens                FcmToken[]
 
   @@index([orgId])
 }
@@ -116,7 +124,8 @@ model Place {
   address          String?
   city             String?
   status           PlaceStatus @default(UNKNOWN)
-  underMaintenance Boolean     @default(false) // set from hardware over MQTT
+  underMaintenance Boolean     @default(false) // set to true by MQTT scenario 5
+  maintenanceSince DateTime?   // when scenario 5 last started. The hardware sends no "cleared" event
   isActive         Boolean     @default(true)
   createdAt        DateTime    @default(now())
   updatedAt        DateTime    @updatedAt
@@ -146,18 +155,21 @@ enum DeviceStatus {
 // active DeviceAssignment, so returning and reusing it keeps history safe.
 model Device {
   id         Int           @id @default(autoincrement())
-  serialNo   String       @unique // also used to identify MQTT messages
+  serialNo   String       @unique // must equal the hardware DEVICE_ID: MQTT topics are <serialNo>/events, /responses, /command
   name       String?
   status     DeviceStatus @default(IN_STOCK)
   streamUrl  String?      // live stream, provided by hardware team
   hasMic     Boolean      @default(false)
-  lastSeenAt DateTime?    // last message received, to spot offline cameras
+  lastSeenAt DateTime?    // last MQTT message received (event or response), to spot offline cameras
+  lastHealth   Json?      // health data from the last successful "Device Status" command
+  lastHealthAt DateTime?
   createdAt  DateTime     @default(now())
   updatedAt  DateTime     @updatedAt
 
   assignments DeviceAssignment[]
   userAccess  DeviceAccess[]
   alerts      Alert[]
+  commands    DeviceCommand[]
 
   @@index([status])
 }
@@ -229,24 +241,30 @@ model DeviceAccess {
 }
 
 // =====================================================================
-// PHASE 5: Events and alerts (provisional until MQTT payload)
+// PHASE 5: Events and alerts (from the hardware team's MQTT contract)
 // =====================================================================
+// Topics per device (DEVICE_ID = Device.serialNo):
+//   <DEVICE_ID>/events     device -> us   detection scenarios 1 to 5 (QoS 1)
+//   <DEVICE_ID>/responses  device -> us   replies to commands
+//   <DEVICE_ID>/command    us -> device   "Device Status", "Camera Temp URL"
+// Images and videos are NOT sent over MQTT. The device uploads them by SFTP
+// first, then publishes the event with the remote file paths.
 
-// Provisional: confirm with the hardware team's MQTT payload
+// One value per hardware scenario (scenario number -> type)
 enum AlertType {
-  NOT_WORKING
-  ABNORMAL_SOUND
-  STRESS_SITUATION
-  PERSON_FALL
-  WALKING_DURING_MAINTENANCE
-  OTHER
+  RUNNING_EMPTY               // scenario 1: escalator running with no passengers
+  PERSON_WAITING_IDLE         // scenario 2: person waiting while escalator is idle
+  ESCALATOR_USED_AS_STAIRS    // scenario 3: walking on an idle escalator
+  WALKING_DURING_MAINTENANCE  // scenario 3 while the place is under maintenance
+  LIFT_EMERGENCY              // scenario 4: distress sound, low posture, gesture or knocking
+  MAINTENANCE_DETECTED        // scenario 5: maintenance barrier or board detected
+  OTHER                       // unknown scenario number, kept for review
 }
 
-// Provisional severity levels
 enum AlertSeverity {
-  INFO
-  WARNING
-  CRITICAL
+  INFO     // scenario 1, 5
+  WARNING  // scenario 2, 3
+  CRITICAL // scenario 4, and scenario 3 during maintenance
 }
 
 // orgId, placeId and deviceId are saved at the time of the event,
@@ -254,17 +272,25 @@ enum AlertSeverity {
 // Always filter alerts by orgId first, then by the user's access.
 model Alert {
   id            Int            @id @default(autoincrement())
-  externalId    String?       @unique // hardware event id, blocks duplicates
+  eventId       String         // "event_id" from the hardware payload
   orgId         Int
   placeId       Int
   deviceId      Int
+  scenario      Int            // 1 to 5, as sent by the hardware
+  operatingMode String?        // "lift" or "escalator"
   type          AlertType
   severity      AlertSeverity @default(WARNING)
-  description   String?
-  videoUrl      String?       // video of the event
-  rawPayload    Json?         // original MQTT message, for debugging
-  occurredAt    DateTime      // when it happened
-  receivedAt    DateTime      @default(now()) // when we got it
+  title         String?        // "scenario_name"
+  description   String?        // "scenario_description"
+  imagePath     String?        // remote SFTP path of the image (never expose directly)
+  videoPath     String?        // remote SFTP path of the video (never expose directly)
+  rawPayload    Json?          // original MQTT message, for debugging
+  occurredAt    DateTime       // "timestamp" from the device
+  receivedAt    DateTime       @default(now()) // when we got it
+
+  // Set by the notification service after it has tried every channel.
+  // null = notification still to be sent (survives restarts and redelivery).
+  notifiedAt    DateTime?
 
   // For the Acknowledge button (comes with the mobile app)
   acknowledgedAt   DateTime?
@@ -275,7 +301,76 @@ model Alert {
   device         Device       @relation(fields: [deviceId], references: [id])
   acknowledgedBy User?        @relation(fields: [acknowledgedById], references: [id])
 
+  @@unique([deviceId, eventId]) // QoS 1 can deliver twice: this blocks duplicates
   @@index([orgId, occurredAt])
   @@index([placeId, occurredAt])
   @@index([deviceId, occurredAt])
+}
+
+// =====================================================================
+// PHASE 6: Commands sent to devices (super admin tools)
+// =====================================================================
+
+enum CommandType {
+  DEVICE_STATUS    // "Device Status": health data
+  CAMERA_TEMP_URL  // "Camera Temp URL": 10 minute tunnel to the camera login page
+}
+
+// Lifecycle from the hardware document. TIMEOUT is ours: no reply arrived in time
+// (silence does not prove the device rejected the command).
+enum CommandStatus {
+  PENDING     // saved, not yet published
+  RECEIVED
+  ACCEPTED
+  PROCESSING
+  SUCCESS
+  REJECTED
+  FAILED
+  EXPIRED     // temporary tunnel closed
+  TIMEOUT
+}
+
+// One row per command. requestId is the correlation id sent to the device.
+// The command token is a secret from the environment: never store it here.
+// result holds health data, or the temporary camera link (sensitive: only
+// SUPER_ADMIN may read it, and it expires).
+model DeviceCommand {
+  id            Int           @id @default(autoincrement())
+  requestId     String        @unique
+  deviceId      Int
+  command       CommandType
+  status        CommandStatus @default(PENDING)
+  step          String?       // latest "step" text from the device
+  errorCode     String?
+  result        Json?
+  requestedById Int
+  requestedAt   DateTime      @default(now())
+  respondedAt   DateTime?     // last response received
+  completedAt   DateTime?     // reached a final status
+  deadlineAt    DateTime?     // after this, mark TIMEOUT if still not final
+
+  device      Device @relation(fields: [deviceId], references: [id])
+  requestedBy User   @relation(fields: [requestedById], references: [id])
+
+  @@index([deviceId, requestedAt])
+  @@index([status, deadlineAt])
+}
+
+// =====================================================================
+// PHASE 7: Push notification tokens (mobile app, later)
+// =====================================================================
+
+// One row per phone or browser. The notification service reads these to send push alerts.
+// Delete a row when Firebase says the token is no longer registered.
+model FcmToken {
+  id        Int      @id @default(autoincrement())
+  userId    Int
+  token     String   @unique
+  platform  String?  // "android", "ios" or "web"
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  user User @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@index([userId])
 }

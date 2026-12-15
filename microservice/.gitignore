@@ -1,0 +1,7 @@
+.env
+node_modules/
+notification/config/firebase/*.json
+notification/config/firebase/escalator-notification.json
+*.log
+!README.md
+

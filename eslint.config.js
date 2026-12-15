@@ -3,7 +3,7 @@ import globals from 'globals';
 
 export default [
   {
-    ignores: ['node_modules/**', 'generated/**', 'prisma/migrations/**'],
+    ignores: ['node_modules/**', 'generated/**', 'prisma/migrations/**', 'microservice/**'],
   },
   js.configs.recommended,
   {

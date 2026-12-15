@@ -1,0 +1,24 @@
+{
+  "name": "escalator-microservices",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Unified package for escalator MQTT producer, RabbitMQ consumer, and notification workers",
+  "scripts": {
+    "start:producer": "node producer/mqtt-producer.js",
+    "start:consumer": "node consumer/rabbitmq-consumer.js",
+    "start:notifier": "node notification/pushNotification.js",
+    "test": "node test/run-tests.js"
+  },
+  "dependencies": {
+    "amqplib": "^2.0.1",
+    "axios": "^1.19.0",
+    "dotenv": "^17.4.2",
+    "firebase-admin": "^14.2.0",
+    "mqtt": "^5.15.2",
+    "nodemailer": "^9.0.5",
+    "pg": "^8.13.1"
+  },
+  "devDependencies": {
+    "aedes": "^1.0.1"
+  }
+}
