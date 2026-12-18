@@ -209,6 +209,30 @@ const parsePlacesInput = (rawPlaces, { allowUpdate }) => {
   return { value: parsed };
 };
 
+const parseRemovePlaceIds = (raw) => {
+  if (!Array.isArray(raw)) {
+    return { error: 'removePlaceIds must be an array.' };
+  }
+  if (raw.length > MAX_PLACES_PER_REQUEST) {
+    return { error: `A maximum of ${MAX_PLACES_PER_REQUEST} places can be removed per request.` };
+  }
+
+  const parsed = [];
+  const seen = new Set();
+  for (const item of raw) {
+    const id = parsePositiveIntValue(item);
+    if (!id) {
+      return { error: 'Each id in removePlaceIds must be a positive integer.' };
+    }
+    if (seen.has(id)) {
+      return { error: 'Duplicate place id in removePlaceIds.' };
+    }
+    seen.add(id);
+    parsed.push(id);
+  }
+  return { value: parsed };
+};
+
 // Escape LIKE wildcards (\, %, _) so PostgreSQL ILIKE matches literal characters.
 export const escapeLikePattern = (value) => value.replace(/[\\%_]/g, '\\$&');
 
@@ -537,11 +561,12 @@ export const updateOrganization = async (req, res, next) => {
 
     const hasName = req.body.name !== undefined;
     const hasPlaces = req.body.places !== undefined;
+    const hasRemovePlaceIds = req.body.removePlaceIds !== undefined;
 
-    if (!hasName && !hasPlaces) {
+    if (!hasName && !hasPlaces && !hasRemovePlaceIds) {
       return res.status(400).json({
         success: false,
-        message: 'At least one of name or places is required.',
+        message: 'At least one of name, places, or removePlaceIds is required.',
       });
     }
 
@@ -569,6 +594,18 @@ export const updateOrganization = async (req, res, next) => {
       parsedPlaces = placesParsed.value;
     }
 
+    let parsedRemovePlaceIds = [];
+    if (hasRemovePlaceIds) {
+      const removeParsed = parseRemovePlaceIds(req.body.removePlaceIds);
+      if (removeParsed.error) {
+        return res.status(400).json({
+          success: false,
+          message: removeParsed.error,
+        });
+      }
+      parsedRemovePlaceIds = removeParsed.value;
+    }
+
     const outcome = await prisma.$transaction(async (tx) => {
       const existingOrg = await tx.organization.findUnique({
         where: { id: orgId },
@@ -586,13 +623,15 @@ export const updateOrganization = async (req, res, next) => {
         }
       }
 
-      if (parsedPlaces !== null) {
-        const hasNewPlaces = parsedPlaces.some((item) => item.id === null);
-        if (!existingOrg.isActive && hasNewPlaces) {
-          return {
-            status: 409,
-            message: 'Cannot add places to a deactivated organization.',
-          };
+      if (parsedPlaces !== null || parsedRemovePlaceIds.length > 0) {
+        if (parsedPlaces !== null) {
+          const hasNewPlaces = parsedPlaces.some((item) => item.id === null);
+          if (!existingOrg.isActive && hasNewPlaces) {
+            return {
+              status: 409,
+              message: 'Cannot add places to a deactivated organization.',
+            };
+          }
         }
 
         const existingPlaces = await tx.place.findMany({
@@ -602,101 +641,149 @@ export const updateOrganization = async (req, res, next) => {
         const existingById = new Map(existingPlaces.map((place) => [place.id, place]));
 
         const updatedIds = new Set();
-        for (const item of parsedPlaces) {
-          if (item.id !== null) {
-            if (!existingById.has(item.id)) {
-              return {
-                status: 400,
-                message: 'Place does not belong to this organization.',
-              };
+        if (parsedPlaces !== null) {
+          for (const item of parsedPlaces) {
+            if (item.id !== null) {
+              if (!existingById.has(item.id)) {
+                return {
+                  status: 400,
+                  message: 'Place does not belong to this organization.',
+                };
+              }
+              updatedIds.add(item.id);
             }
-            updatedIds.add(item.id);
           }
         }
 
-        // Check resulting place names for case-insensitive collisions within this organization.
-        const finalNames = new Set();
-        for (const place of existingPlaces) {
-          if (!updatedIds.has(place.id)) {
-            finalNames.add(place.name.toLowerCase());
-          }
-        }
-        for (const item of parsedPlaces) {
-          const effectiveName =
-            item.name !== undefined ? item.name : existingById.get(item.id).name;
-          const lower = effectiveName.toLowerCase();
-          if (finalNames.has(lower)) {
+        const removedIdSet = new Set(parsedRemovePlaceIds);
+        for (const removeId of parsedRemovePlaceIds) {
+          if (!existingById.has(removeId)) {
             return {
-              status: 409,
-              message: 'Place name already exists in this organization.',
+              status: 400,
+              message: 'Place does not belong to this organization.',
             };
           }
-          finalNames.add(lower);
+          if (updatedIds.has(removeId)) {
+            return {
+              status: 400,
+              message: 'A place cannot be both updated and removed in the same request.',
+            };
+          }
         }
 
-        const updateItems = [];
-        const createItems = [];
-        for (const item of parsedPlaces) {
-          if (item.id === null) {
-            createItems.push(item);
-            continue;
-          }
+        if (parsedRemovePlaceIds.length > 0) {
+          const [assignmentRefs, alertRefs] = await Promise.all([
+            tx.deviceAssignment.count({
+              where: { placeId: { in: parsedRemovePlaceIds } },
+            }),
+            tx.alert.count({
+              where: { placeId: { in: parsedRemovePlaceIds } },
+            }),
+          ]);
 
-          const current = existingById.get(item.id);
-          if (item.type !== undefined && item.type !== current.type) {
-            const assignmentCount = await tx.deviceAssignment.count({
-              where: { placeId: current.id },
-            });
-            if (assignmentCount > 0) {
-              return {
-                status: 409,
-                message: 'Cannot change type of a place that has device assignments.',
-              };
+          if (assignmentRefs > 0 || alertRefs > 0) {
+            return {
+              status: 409,
+              message:
+                'Cannot remove a location that has device assignments or alerts. Deactivate it instead.',
+            };
+          }
+        }
+
+        if (parsedPlaces !== null) {
+          // Check resulting place names for case-insensitive collisions within this organization.
+          const finalNames = new Set();
+          for (const place of existingPlaces) {
+            if (!updatedIds.has(place.id) && !removedIdSet.has(place.id)) {
+              finalNames.add(place.name.toLowerCase());
             }
           }
-
-          if (item.isActive === false) {
-            const activeAssignmentCount = await tx.deviceAssignment.count({
-              where: { placeId: current.id, returnedAt: null },
-            });
-            if (activeAssignmentCount > 0) {
+          for (const item of parsedPlaces) {
+            const effectiveName =
+              item.name !== undefined ? item.name : existingById.get(item.id).name;
+            const lower = effectiveName.toLowerCase();
+            if (finalNames.has(lower)) {
               return {
                 status: 409,
-                message: 'Cannot deactivate a place with an active device assignment.',
+                message: 'Place name already exists in this organization.',
               };
             }
-          }
-
-          updateItems.push(item);
-        }
-
-        for (const item of updateItems) {
-          const data = {};
-          if (item.name !== undefined) data.name = item.name;
-          if (item.type !== undefined) data.type = item.type;
-          if (item.address !== undefined) data.address = item.address;
-          if (item.city !== undefined) data.city = item.city;
-          if (item.isActive !== undefined) data.isActive = item.isActive;
-
-          if (Object.keys(data).length > 0) {
-            await tx.place.update({
-              where: { id: item.id },
-              data,
-            });
+            finalNames.add(lower);
           }
         }
 
-        if (createItems.length > 0) {
-          await tx.place.createMany({
-            data: createItems.map((place) => ({
-              orgId,
-              name: place.name,
-              type: place.type,
-              address: place.address,
-              city: place.city,
-              isActive: true,
-            })),
+        if (parsedRemovePlaceIds.length > 0) {
+          // Delete first so removed place names can be reused in the same transaction.
+          await tx.place.deleteMany({
+            where: { id: { in: parsedRemovePlaceIds }, orgId },
           });
+        }
+
+        if (parsedPlaces !== null) {
+          const updateItems = [];
+          const createItems = [];
+          for (const item of parsedPlaces) {
+            if (item.id === null) {
+              createItems.push(item);
+              continue;
+            }
+
+            const current = existingById.get(item.id);
+            if (item.type !== undefined && item.type !== current.type) {
+              const assignmentCount = await tx.deviceAssignment.count({
+                where: { placeId: current.id },
+              });
+              if (assignmentCount > 0) {
+                return {
+                  status: 409,
+                  message: 'Cannot change type of a place that has device assignments.',
+                };
+              }
+            }
+
+            if (item.isActive === false) {
+              const activeAssignmentCount = await tx.deviceAssignment.count({
+                where: { placeId: current.id, returnedAt: null },
+              });
+              if (activeAssignmentCount > 0) {
+                return {
+                  status: 409,
+                  message: 'Cannot deactivate a place with an active device assignment.',
+                };
+              }
+            }
+
+            updateItems.push(item);
+          }
+
+          for (const item of updateItems) {
+            const data = {};
+            if (item.name !== undefined) data.name = item.name;
+            if (item.type !== undefined) data.type = item.type;
+            if (item.address !== undefined) data.address = item.address;
+            if (item.city !== undefined) data.city = item.city;
+            if (item.isActive !== undefined) data.isActive = item.isActive;
+
+            if (Object.keys(data).length > 0) {
+              await tx.place.update({
+                where: { id: item.id },
+                data,
+              });
+            }
+          }
+
+          if (createItems.length > 0) {
+            await tx.place.createMany({
+              data: createItems.map((place) => ({
+                orgId,
+                name: place.name,
+                type: place.type,
+                address: place.address,
+                city: place.city,
+                isActive: true,
+              })),
+            });
+          }
         }
       }
 

@@ -10,6 +10,7 @@ const MAX_INT4 = 2147483647;
 const MAX_BULK_RETURN = 100;
 const SERIAL_NO_REGEX = /^[A-Za-z0-9._-]+$/;
 const DEVICE_STATUSES = new Set(['IN_STOCK', 'ASSIGNED', 'RETURNED', 'FAULTY', 'RETIRED']);
+const ASSIGNABLE_STATUSES = new Set(['IN_STOCK', 'RETURNED']);
 const ALLOWED_STREAM_PROTOCOLS = new Set(['http:', 'https:', 'rtsp:', 'rtsps:', 'rtmp:', 'rtmps:']);
 
 const ALLOWED_STATUS_TRANSITIONS = {
@@ -65,8 +66,21 @@ const formatAssignmentSummary = (assignment) => ({
   place: assignment.place,
 });
 
-const formatDevice = (device, { includeStreamUrl, includeHistory, includeHealth = false }) => {
+const formatHistoryEntry = (entry) => ({
+  id: entry.id,
+  assignedAt: entry.assignedAt,
+  returnedAt: entry.returnedAt,
+  returnReason: entry.returnReason,
+  org: entry.org,
+  place: entry.place,
+});
+
+const formatDevice = (
+  device,
+  { includeStreamUrl, includeHistory, includeHealth = false, includeLastAssignment = false }
+) => {
   const active = (device.assignments || []).find((entry) => entry.returnedAt === null) || null;
+  const lastClosed = (device.assignments || []).find((entry) => entry.returnedAt !== null) || null;
   const payload = {
     id: device.id,
     serialNo: device.serialNo,
@@ -89,15 +103,12 @@ const formatDevice = (device, { includeStreamUrl, includeHistory, includeHealth 
 
   payload.currentAssignment = active ? formatAssignmentSummary(active) : null;
 
+  if (includeLastAssignment) {
+    payload.lastAssignment = lastClosed ? formatHistoryEntry(lastClosed) : null;
+  }
+
   if (includeHistory) {
-    payload.assignments = (device.assignments || []).map((entry) => ({
-      id: entry.id,
-      assignedAt: entry.assignedAt,
-      returnedAt: entry.returnedAt,
-      returnReason: entry.returnReason,
-      org: entry.org,
-      place: entry.place,
-    }));
+    payload.assignments = (device.assignments || []).map(formatHistoryEntry);
   }
 
   return payload;
@@ -248,6 +259,7 @@ export const listDevices = async (req, res, next) => {
       limit: rawLimit,
       search: rawSearch,
       status: rawStatus,
+      excludeStatus: rawExcludeStatus,
       orgId: rawOrgId,
       placeId: rawPlaceId,
     } = req.query;
@@ -274,6 +286,33 @@ export const listDevices = async (req, res, next) => {
         success: false,
         message: 'Invalid status query parameter.',
       });
+    }
+
+    let excludeStatuses = [];
+    if (rawExcludeStatus !== undefined) {
+      if (typeof rawExcludeStatus !== 'string' || rawExcludeStatus.trim() === '') {
+        return res.status(400).json({
+          success: false,
+          message: 'Invalid excludeStatus query parameter.',
+        });
+      }
+      const parts = rawExcludeStatus
+        .split(',')
+        .map((item) => item.trim())
+        .filter(Boolean);
+      if (parts.length === 0 || parts.some((item) => !DEVICE_STATUSES.has(item))) {
+        return res.status(400).json({
+          success: false,
+          message: 'Invalid excludeStatus query parameter.',
+        });
+      }
+      excludeStatuses = Array.from(new Set(parts));
+      if (status !== 'all' && excludeStatuses.includes(status)) {
+        return res.status(400).json({
+          success: false,
+          message: 'status and excludeStatus cannot overlap.',
+        });
+      }
     }
 
     if (rawSearch !== undefined && typeof rawSearch !== 'string') {
@@ -309,6 +348,8 @@ export const listDevices = async (req, res, next) => {
     const where = {};
     if (status !== 'all') {
       where.status = status;
+    } else if (excludeStatuses.length > 0 && req.user.role === 'SUPER_ADMIN') {
+      where.status = { notIn: excludeStatuses };
     }
 
     if (trimmedSearch.length > 0) {
@@ -387,12 +428,17 @@ export const listDevices = async (req, res, next) => {
     ]);
 
     const includeStreamUrl = req.user.role === 'SUPER_ADMIN';
+    const includeLastAssignment = req.user.role === 'SUPER_ADMIN';
 
     return res.status(200).json({
       success: true,
       data: {
         items: rows.map((device) =>
-          formatDevice(device, { includeStreamUrl, includeHistory: false })
+          formatDevice(device, {
+            includeStreamUrl,
+            includeHistory: false,
+            includeLastAssignment,
+          })
         ),
         pagination: {
           page,
@@ -825,8 +871,8 @@ export const assignDevice = async (req, res, next) => {
         return { status: 404, message: 'Device not found.' };
       }
 
-      if (device.status !== 'IN_STOCK') {
-        return { status: 409, message: 'Only IN_STOCK devices can be assigned.' };
+      if (!ASSIGNABLE_STATUSES.has(device.status)) {
+        return { status: 409, message: 'Only IN_STOCK or RETURNED devices can be assigned.' };
       }
 
       const place = await tx.place.findUnique({
@@ -850,14 +896,14 @@ export const assignDevice = async (req, res, next) => {
         };
       }
 
-      // Guard against concurrent assignments of the same IN_STOCK device.
+      // Guard against concurrent assignments of the same assignable device.
       const updated = await tx.device.updateMany({
-        where: { id: deviceId, status: 'IN_STOCK' },
+        where: { id: deviceId, status: { in: ['IN_STOCK', 'RETURNED'] } },
         data: { status: 'ASSIGNED' },
       });
 
       if (updated.count === 0) {
-        return { status: 409, message: 'Device is no longer IN_STOCK.' };
+        return { status: 409, message: 'Device is no longer IN_STOCK or RETURNED.' };
       }
 
       await tx.deviceAssignment.create({

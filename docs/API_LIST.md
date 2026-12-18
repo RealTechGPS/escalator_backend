@@ -178,21 +178,22 @@ Summary of all endpoint changes since the 40-endpoint baseline used for the Word
 
 ### `PATCH /api/organizations/:id`
 - **Allowed Roles:** `SUPER_ADMIN`
-- **Purpose:** Update an organization's `name` and/or create/update its `places` in one atomic transaction.
+- **Purpose:** Update an organization's `name` and/or create/update/remove its `places` in one atomic transaction.
 - **Path Params:** `id` (required positive 32-bit integer)
 - **Query Params:** None
-- **Request Body:** At least one of `name` or `places` required:
+- **Request Body:** At least one of `name`, `places`, or `removePlaceIds` required:
   - `name` (string, optional, trimmed, 2 to 100 chars)
   - `places` (array, optional, max 200 items). Each item:
     - With `id` (positive 32-bit integer belonging to this org, no duplicate `id`s in request): updates any provided `name`, `type`, `address`, `city`, `isActive`
     - Without `id`: creates new active place (`name` and `type` required, `isActive` forced `true`)
-    - Omitted places remain untouched; `status`, `underMaintenance`, and `maintenanceSince` are ignored
+    - Omitted places remain untouched unless listed in `removePlaceIds`; `status`, `underMaintenance`, and `maintenanceSince` are ignored
+  - `removePlaceIds` (array of positive 32-bit integers, optional, max 200 items): deletes unused places belonging to this org (fails with `409` if any listed place has device assignments or alerts)
 - **Success Response (`200`):**
   `{ id, name, isActive, createdAt, updatedAt, places: [{ id, name, type, address, city, status, underMaintenance, maintenanceSince, isActive, createdAt, updatedAt, activeDevices }] }`
 - **Error Responses:**
-  - `400`: `"Invalid organization ID."`, `"Request body must be a JSON object."`, `"At least one of name or places is required."`, `"Each place id must be a positive integer."`, `"Duplicate place id in request."`, `"Place does not belong to this organization."`, plus all org/place field validation errors from `POST /api/organizations`
+  - `400`: `"Invalid organization ID."`, `"Request body must be a JSON object."`, `"At least one of name, places, or removePlaceIds is required."`, `"Each place id must be a positive integer."`, `"Duplicate place id in request."`, `"removePlaceIds must be an array."`, `"A maximum of 200 places can be removed per request."`, `"Each id in removePlaceIds must be a positive integer."`, `"Duplicate place id in removePlaceIds."`, `"A place cannot be both updated and removed in the same request."`, `"Place does not belong to this organization."`, plus all org/place field validation errors from `POST /api/organizations`
   - `404`: `"Organization not found."`
-  - `409`: `"Organization name already exists."`, `"Cannot add places to a deactivated organization."`, `"Place name already exists in this organization."`, `"Cannot change type of a place that has device assignments."`, `"Cannot deactivate a place with an active device assignment."`
+  - `409`: `"Organization name already exists."`, `"Cannot add places to a deactivated organization."`, `"Place name already exists in this organization."`, `"Cannot change type of a place that has device assignments."`, `"Cannot deactivate a place with an active device assignment."`, `"Cannot remove a location that has device assignments or alerts. Deactivate it instead."`
   - `requireAuth` (`401`, `403`), `requireRole` (`403`)
 
 ### `PATCH /api/organizations/:id/status`
@@ -416,7 +417,7 @@ Summary of all endpoint changes since the 40-endpoint baseline used for the Word
   - `orgId` (optional positive 32-bit integer string)
 - **Request Body:** None
 - **Success Response (`200`):**
-  `{ items: [{ id, name, username, role, orgId, accessType, emails, mobile, emailNotificationEnabled, smsNotificationEnabled, isActive, lastLoginAt, createdAt, updatedAt, org: { id, name, isActive } }], pagination: { page, limit, total, totalPages } }`
+  `{ items: [{ id, name, username, role, orgId, accessType, accessPlaces: [{ id, name, type }], accessDevices: [{ id, name, serialNo, placeId, place: { id, name, type } }], emails, mobile, emailNotificationEnabled, smsNotificationEnabled, isActive, lastLoginAt, createdAt, updatedAt, org: { id, name, isActive } }], pagination: { page, limit, total, totalPages } }`
 - **Error Responses:**
   - `400`: query validation errors (`page`, `limit`, `status`, `search`, `orgId`)
   - `404`: `"Organization not found."` (`ADMIN` filtering by unassigned `orgId`)
@@ -456,7 +457,7 @@ Summary of all endpoint changes since the 40-endpoint baseline used for the Word
 - **Purpose:** Get one `USER` account by ID.
 - **Path Params:** `id` (required positive 32-bit integer)
 - **Query / Request Body:** None
-- **Success Response (`200`):** `{ id, name, username, role, orgId, accessType, emails, mobile, emailNotificationEnabled, smsNotificationEnabled, isActive, lastLoginAt, createdAt, updatedAt, org: { id, name, isActive } }`
+- **Success Response (`200`):** `{ id, name, username, role, orgId, accessType, accessPlaces, accessDevices, emails, mobile, emailNotificationEnabled, smsNotificationEnabled, isActive, lastLoginAt, createdAt, updatedAt, org: { id, name, isActive } }`
 - **Error Responses:**
   - `400`: `"Invalid user ID."`
   - `404`: `"User not found."` (also when `ADMIN` targets non-`USER` or out-of-scope `USER`)
@@ -464,20 +465,23 @@ Summary of all endpoint changes since the 40-endpoint baseline used for the Word
 
 ### `POST /api/users`
 - **Allowed Roles:** `SUPER_ADMIN`, `ADMIN` (`ADMIN` scoped to `AdminOrg`)
-- **Purpose:** Create a new `USER` account assigned to an active organization (starts as `SELECTED` with no access rows).
+- **Purpose:** Create a new `USER` account assigned to an active organization, optionally setting `accessType` (`ALL` or `SELECTED`), `placeIds`, and `deviceIds` in the same transaction (defaults to `SELECTED` with empty access if omitted).
 - **Path / Query Params:** None
 - **Request Body:**
   - `name` (string, required, trimmed, 2 to 100 chars)
   - `username` (string, required, trimmed & lowercased, 3 to 30 chars, `/^[a-z0-9._-]+$/`)
   - `password` (string, required, 6 to 64 chars)
   - `orgId` (positive 32-bit integer, required, immutable after create)
+  - `accessType` (`"ALL" | "SELECTED"`, optional, default `"SELECTED"`)
+  - `placeIds` (array of positive 32-bit integers, optional, max 500, used when `accessType` is `"SELECTED"`)
+  - `deviceIds` (array of positive 32-bit integers, optional, max 500, used when `accessType` is `"SELECTED"`)
   - `emails` (string[], optional, default `[]`, raw array max 50 items, trimmed & lowercased, valid emails max 254 chars, deduplicated case-insensitively, max 5 unique emails)
   - `mobile` (string | null, optional, trimmed, optional leading `+` + spaces/dashes stripped, digits-only stored 10 to 15 digits, `""` becomes `null`; SMS gateway format is verified when SMS is configured)
   - `emailNotificationEnabled` (boolean, optional, default `false`; requires non-empty `emails` when `true`)
   - `smsNotificationEnabled` (boolean, optional, default `false`; requires non-null `mobile` when `true`)
-- **Success Response (`201`):** `{ id, name, username, role, orgId, accessType, emails, mobile, emailNotificationEnabled, smsNotificationEnabled, isActive, lastLoginAt, createdAt, updatedAt, org: { id, name, isActive } }`
+- **Success Response (`201`):** `{ id, name, username, role, orgId, accessType, accessPlaces, accessDevices, emails, mobile, emailNotificationEnabled, smsNotificationEnabled, isActive, lastLoginAt, createdAt, updatedAt, org: { id, name, isActive } }`
 - **Error Responses:**
-  - `400`: `"Request body must be a JSON object."`, name/username/password errors, `"orgId must be a positive integer."`, `"Organization does not exist."`, `"Cannot create user in a deactivated organization."`, email/mobile/notification errors (same as `POST /api/admins`)
+  - `400`: `"Request body must be a JSON object."`, name/username/password errors, `"orgId must be a positive integer."`, `"Organization does not exist."`, `"Cannot create user in a deactivated organization."`, `"accessType must be ALL or SELECTED."`, `placeIds`/`deviceIds` validation errors, email/mobile/notification errors (same as `POST /api/admins`)
   - `404`: `"Organization not found."` (`ADMIN` passing unassigned `orgId`)
   - `409`: `"Username already taken."`
   - `requireAuth` (`401`, `403`), `requireRole` (`403`)
@@ -494,7 +498,7 @@ Summary of all endpoint changes since the 40-endpoint baseline used for the Word
   - `mobile` (string | null, optional, 10 to 15 digits stored)
   - `emailNotificationEnabled` (boolean, optional, validated against merged `emails`)
   - `smsNotificationEnabled` (boolean, optional, validated against merged `mobile`)
-- **Success Response (`200`):** `{ id, name, username, role, orgId, accessType, emails, mobile, emailNotificationEnabled, smsNotificationEnabled, isActive, lastLoginAt, createdAt, updatedAt, org: { id, name, isActive } }`
+- **Success Response (`200`):** `{ id, name, username, role, orgId, accessType, accessPlaces, accessDevices, emails, mobile, emailNotificationEnabled, smsNotificationEnabled, isActive, lastLoginAt, createdAt, updatedAt, org: { id, name, isActive } }`
 - **Error Responses:**
   - `400`: `"Invalid user ID."`, `"Request body must be a JSON object."`, `"At least one editable field is required."`, name/username/notification validation errors and merged consistency errors
   - `404`: `"User not found."` (also when `ADMIN` targets non-`USER` or out-of-scope `USER`)
@@ -508,7 +512,7 @@ Summary of all endpoint changes since the 40-endpoint baseline used for the Word
 - **Query Params:** None
 - **Request Body:**
   - `isActive` (boolean, required)
-- **Success Response (`200`):** `{ id, name, username, role, orgId, accessType, emails, mobile, emailNotificationEnabled, smsNotificationEnabled, isActive, lastLoginAt, createdAt, updatedAt, org: { id, name, isActive } }`
+- **Success Response (`200`):** `{ id, name, username, role, orgId, accessType, accessPlaces, accessDevices, emails, mobile, emailNotificationEnabled, smsNotificationEnabled, isActive, lastLoginAt, createdAt, updatedAt, org: { id, name, isActive } }`
 - **Error Responses:**
   - `400`: `"Invalid user ID."`, `"isActive must be a boolean."`
   - `403`: `"Cannot deactivate your own account."` (plus `requireAuth`/`requireRole`)
@@ -540,14 +544,15 @@ Summary of all endpoint changes since the 40-endpoint baseline used for the Word
   - `limit` (optional integer string `1..100`, default `10`)
   - `search` (optional string, trimmed, case-insensitive on `serialNo` or `name`, `%`/`_`/`\` escaped)
   - `status` (optional `"IN_STOCK" | "ASSIGNED" | "RETURNED" | "FAULTY" | "RETIRED" | "all"`, default `"all"`)
+  - `excludeStatus` (optional comma-separated `DeviceStatus` list, e.g. `"RETURNED"`, applied when `status=all` for `SUPER_ADMIN`)
   - `orgId` (optional positive 32-bit integer string; active assignment org)
   - `placeId` (optional positive 32-bit integer string; active assignment place)
 - **Request Body:** None
 - **Success Response (`200`):**
-  - `SUPER_ADMIN`: `{ items: [{ id, serialNo, name, status, hasMic, lastSeenAt, lastHealthAt, createdAt, updatedAt, streamUrl, currentAssignment }], pagination: { page, limit, total, totalPages } }`
-  - `ADMIN`: same items without `streamUrl`; neither role receives `lastHealth` on the list endpoint (`currentAssignment` is `{ id, assignedAt, org: { id, name }, place: { id, name, type } } | null`; passing a non-`ASSIGNED` `status` filter as `ADMIN` yields empty `items`)
+  - `SUPER_ADMIN`: `{ items: [{ id, serialNo, name, status, hasMic, lastSeenAt, lastHealthAt, createdAt, updatedAt, streamUrl, currentAssignment, lastAssignment }], pagination: { page, limit, total, totalPages } }` (`lastAssignment` is the latest closed `{ id, assignedAt, returnedAt, returnReason, org, place } | null`)
+  - `ADMIN`: same items without `streamUrl` or `lastAssignment`; neither role receives `lastHealth` on the list endpoint (`currentAssignment` is `{ id, assignedAt, org: { id, name }, place: { id, name, type } } | null`; passing a non-`ASSIGNED` `status` filter as `ADMIN` yields empty `items`)
 - **Error Responses:**
-  - `400`: `"Invalid page query parameter."`, `"Invalid limit query parameter (must be 1 to 100)."`, `"Invalid status query parameter."`, `"Invalid search query parameter."`, `"Invalid orgId query parameter."`, `"Invalid placeId query parameter."`
+  - `400`: `"Invalid page query parameter."`, `"Invalid limit query parameter (must be 1 to 100)."`, `"Invalid status query parameter."`, `"Invalid excludeStatus query parameter."`, `"status and excludeStatus cannot overlap."`, `"Invalid search query parameter."`, `"Invalid orgId query parameter."`, `"Invalid placeId query parameter."`
   - `404`: `"Organization not found."` (`ADMIN` with unassigned `orgId`), `"Place not found."` (`ADMIN` with missing or unassigned `placeId`)
   - `requireAuth` (`401`, `403`), `requireRole` (`403`)
 
@@ -619,7 +624,7 @@ Summary of all endpoint changes since the 40-endpoint baseline used for the Word
 
 ### `POST /api/devices/:id/assign`
 - **Allowed Roles:** `SUPER_ADMIN`
-- **Purpose:** Assign an `IN_STOCK` device to an active `Place` of an active `Organization`.
+- **Purpose:** Assign an `IN_STOCK` or `RETURNED` device to an active `Place` of an active `Organization`.
 - **Path Params:** `id` (required positive 32-bit integer)
 - **Query Params:** None
 - **Request Body:**
@@ -629,7 +634,7 @@ Summary of all endpoint changes since the 40-endpoint baseline used for the Word
 - **Error Responses:**
   - `400`: `"Invalid device ID."`, `"Request body must be a JSON object."`, `"placeId must be a positive integer."`, `"Place and its organization must be active."`
   - `404`: `"Device not found."`, `"Place not found."`
-  - `409`: `"Only IN_STOCK devices can be assigned."`, `"Device is no longer IN_STOCK."`, `"Device already has an active assignment."` (`P2002` from `one_active_assignment`)
+  - `409`: `"Only IN_STOCK or RETURNED devices can be assigned."`, `"Device is no longer IN_STOCK or RETURNED."`, `"Device already has an active assignment."` (`P2002` from `one_active_assignment`)
   - `requireAuth` (`401`, `403`), `requireRole` (`403`)
 
 ### `POST /api/devices/:id/reassign`

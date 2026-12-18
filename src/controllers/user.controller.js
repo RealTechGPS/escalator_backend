@@ -1024,10 +1024,12 @@ export const listUsers = async (req, res, next) => {
       prisma.user.count({ where }),
     ]);
 
+    const enrichedItems = await attachUserAccessDetails(prisma, items);
+
     return res.status(200).json({
       success: true,
       data: {
-        items,
+        items: enrichedItems,
         pagination: {
           page: parsed.page,
           limit: parsed.limit,
@@ -1064,7 +1066,8 @@ export const getUserById = async (req, res, next) => {
       }
     }
 
-    return res.status(200).json({ success: true, data: user });
+    const [enrichedUser] = await attachUserAccessDetails(prisma, [user]);
+    return res.status(200).json({ success: true, data: enrichedUser });
   } catch (err) {
     return next(err);
   }
@@ -1105,6 +1108,34 @@ export const createUser = async (req, res, next) => {
       return res.status(400).json({ success: false, message: consistencyError });
     }
 
+    const accessTypeParsed =
+      req.body.accessType !== undefined
+        ? parseAccessType(req.body.accessType, true)
+        : { value: 'SELECTED' };
+    if (accessTypeParsed.error) {
+      return res.status(400).json({ success: false, message: accessTypeParsed.error });
+    }
+    const nextAccessType = accessTypeParsed.value;
+
+    let placeIds = [];
+    let deviceIds = [];
+    if (nextAccessType === 'SELECTED') {
+      if (req.body.placeIds !== undefined) {
+        const placeIdsParsed = parseAccessIdList(req.body.placeIds, 'placeIds');
+        if (placeIdsParsed.error) {
+          return res.status(400).json({ success: false, message: placeIdsParsed.error });
+        }
+        placeIds = placeIdsParsed.value;
+      }
+      if (req.body.deviceIds !== undefined) {
+        const deviceIdsParsed = parseAccessIdList(req.body.deviceIds, 'deviceIds');
+        if (deviceIdsParsed.error) {
+          return res.status(400).json({ success: false, message: deviceIdsParsed.error });
+        }
+        deviceIds = deviceIdsParsed.value;
+      }
+    }
+
     // ADMIN checks org assignment first; any unassigned orgId (existing or not) returns 404.
     if (req.user.role === 'ADMIN') {
       const allowed = await checkAdminOrgAccess(req.user, orgId);
@@ -1134,21 +1165,53 @@ export const createUser = async (req, res, next) => {
       return res.status(409).json({ success: false, message: 'Username already taken.' });
     }
 
-    const created = await prisma.user.create({
-      data: {
-        name: nameParsed.value,
-        username: usernameParsed.value,
-        password: passwordParsed.value,
-        role: 'USER',
-        orgId,
-        accessType: 'SELECTED',
-        ...notifParsed.data,
-        createdById: req.user.id,
-      },
-      select: USER_SELECT,
+    const createdOutcome = await prisma.$transaction(async (tx) => {
+      if (nextAccessType === 'SELECTED' && (placeIds.length > 0 || deviceIds.length > 0)) {
+        const accessValidation = await validateUserAccessTargets(tx, orgId, placeIds, deviceIds);
+        if (accessValidation) {
+          return accessValidation;
+        }
+      }
+
+      const created = await tx.user.create({
+        data: {
+          name: nameParsed.value,
+          username: usernameParsed.value,
+          password: passwordParsed.value,
+          role: 'USER',
+          orgId,
+          accessType: nextAccessType,
+          ...notifParsed.data,
+          createdById: req.user.id,
+        },
+        select: USER_SELECT,
+      });
+
+      if (nextAccessType === 'SELECTED') {
+        if (placeIds.length > 0) {
+          await tx.placeAccess.createMany({
+            data: placeIds.map((placeId) => ({ userId: created.id, placeId })),
+          });
+        }
+        if (deviceIds.length > 0) {
+          await tx.deviceAccess.createMany({
+            data: deviceIds.map((deviceId) => ({ userId: created.id, deviceId })),
+          });
+        }
+      }
+
+      const [enriched] = await attachUserAccessDetails(tx, [created]);
+      return { status: 201, data: enriched };
     });
 
-    return res.status(201).json({ success: true, data: created });
+    if (createdOutcome.status !== 201) {
+      return res.status(createdOutcome.status).json({
+        success: false,
+        message: createdOutcome.message,
+      });
+    }
+
+    return res.status(201).json({ success: true, data: createdOutcome.data });
   } catch (err) {
     if (isUniqueViolation(err)) {
       return res.status(409).json({ success: false, message: 'Username already taken.' });
@@ -1241,7 +1304,8 @@ export const updateUser = async (req, res, next) => {
       select: USER_SELECT,
     });
 
-    return res.status(200).json({ success: true, data: updated });
+    const [enriched] = await attachUserAccessDetails(prisma, [updated]);
+    return res.status(200).json({ success: true, data: enriched });
   } catch (err) {
     if (isUniqueViolation(err)) {
       return res.status(409).json({ success: false, message: 'Username already taken.' });
@@ -1291,7 +1355,8 @@ export const updateUserStatus = async (req, res, next) => {
       select: USER_SELECT,
     });
 
-    return res.status(200).json({ success: true, data: updated });
+    const [enriched] = await attachUserAccessDetails(prisma, [updated]);
+    return res.status(200).json({ success: true, data: enriched });
   } catch (err) {
     return next(err);
   }
@@ -1387,6 +1452,162 @@ const parseAccessIdList = (raw, fieldName) => {
   }
 
   return { value: unique };
+};
+
+const validateUserAccessTargets = async (tx, orgId, placeIds, deviceIds) => {
+  if (placeIds.length > 0) {
+    const validPlaces = await tx.place.findMany({
+      where: {
+        id: { in: placeIds },
+        orgId,
+        isActive: true,
+      },
+      select: { id: true },
+    });
+
+    if (validPlaces.length !== placeIds.length) {
+      return {
+        status: 400,
+        message: 'One or more place IDs are invalid, inactive, or do not belong to the user organization.',
+      };
+    }
+  }
+
+  if (deviceIds.length > 0) {
+    const validDevices = await tx.device.findMany({
+      where: {
+        id: { in: deviceIds },
+        status: 'ASSIGNED',
+        assignments: {
+          some: {
+            returnedAt: null,
+            orgId,
+            place: { isActive: true },
+          },
+        },
+      },
+      select: { id: true },
+    });
+
+    if (validDevices.length !== deviceIds.length) {
+      return {
+        status: 400,
+        message: 'One or more device IDs are invalid or not currently assigned to this organization.',
+      };
+    }
+  }
+
+  return null;
+};
+
+const attachUserAccessDetails = async (client, users) => {
+  const selectedUsers = users.filter((u) => u.accessType === 'SELECTED' && u.orgId !== null);
+  if (selectedUsers.length === 0) {
+    return users.map((u) => ({
+      ...u,
+      accessPlaces: [],
+      accessDevices: [],
+    }));
+  }
+
+  const selectedIds = selectedUsers.map((u) => u.id);
+  const orgByUserId = new Map(selectedUsers.map((u) => [u.id, u.orgId]));
+
+  const [placeRows, deviceRows] = await Promise.all([
+    client.placeAccess.findMany({
+      where: {
+        userId: { in: selectedIds },
+        place: { isActive: true },
+      },
+      orderBy: [{ place: { name: 'asc' } }, { placeId: 'asc' }],
+      select: {
+        userId: true,
+        place: {
+          select: {
+            id: true,
+            name: true,
+            type: true,
+            orgId: true,
+          },
+        },
+      },
+    }),
+    client.deviceAccess.findMany({
+      where: {
+        userId: { in: selectedIds },
+        device: {
+          status: 'ASSIGNED',
+          assignments: {
+            some: {
+              returnedAt: null,
+              place: { isActive: true },
+            },
+          },
+        },
+      },
+      orderBy: [{ device: { serialNo: 'asc' } }, { deviceId: 'asc' }],
+      select: {
+        userId: true,
+        device: {
+          select: {
+            id: true,
+            name: true,
+            serialNo: true,
+            assignments: {
+              where: {
+                returnedAt: null,
+                place: { isActive: true },
+              },
+              take: 1,
+              select: {
+                orgId: true,
+                place: {
+                  select: {
+                    id: true,
+                    name: true,
+                    type: true,
+                  },
+                },
+              },
+            },
+          },
+        },
+      },
+    }),
+  ]);
+
+  const placesMap = new Map();
+  for (const row of placeRows) {
+    if (row.place.orgId !== orgByUserId.get(row.userId)) continue;
+    const list = placesMap.get(row.userId) ?? [];
+    list.push({
+      id: row.place.id,
+      name: row.place.name,
+      type: row.place.type,
+    });
+    placesMap.set(row.userId, list);
+  }
+
+  const devicesMap = new Map();
+  for (const row of deviceRows) {
+    const activeAssignment = row.device.assignments[0];
+    if (!activeAssignment || activeAssignment.orgId !== orgByUserId.get(row.userId)) continue;
+    const list = devicesMap.get(row.userId) ?? [];
+    list.push({
+      id: row.device.id,
+      name: row.device.name,
+      serialNo: row.device.serialNo,
+      placeId: activeAssignment.place.id,
+      place: activeAssignment.place,
+    });
+    devicesMap.set(row.userId, list);
+  }
+
+  return users.map((u) => ({
+    ...u,
+    accessPlaces: u.accessType === 'SELECTED' ? (placesMap.get(u.id) ?? []) : [],
+    accessDevices: u.accessType === 'SELECTED' ? (devicesMap.get(u.id) ?? []) : [],
+  }));
 };
 
 const loadUserAccess = async (client, userId, accessType, orgId) => {
@@ -1604,46 +1825,9 @@ export const putUserAccess = async (req, res, next) => {
         };
       }
 
-      if (placeIds.length > 0) {
-        const validPlaces = await tx.place.findMany({
-          where: {
-            id: { in: placeIds },
-            orgId: target.orgId,
-            isActive: true,
-          },
-          select: { id: true },
-        });
-
-        if (validPlaces.length !== placeIds.length) {
-          return {
-            status: 400,
-            message: 'One or more place IDs are invalid, inactive, or do not belong to the user organization.',
-          };
-        }
-      }
-
-      if (deviceIds.length > 0) {
-        const validDevices = await tx.device.findMany({
-          where: {
-            id: { in: deviceIds },
-            status: 'ASSIGNED',
-            assignments: {
-              some: {
-                returnedAt: null,
-                orgId: target.orgId,
-                place: { isActive: true },
-              },
-            },
-          },
-          select: { id: true },
-        });
-
-        if (validDevices.length !== deviceIds.length) {
-          return {
-            status: 400,
-            message: 'One or more device IDs are invalid or not currently assigned to this organization.',
-          };
-        }
+      const accessValidation = await validateUserAccessTargets(tx, target.orgId, placeIds, deviceIds);
+      if (accessValidation) {
+        return accessValidation;
       }
 
       await tx.placeAccess.deleteMany({ where: { userId: id } });
