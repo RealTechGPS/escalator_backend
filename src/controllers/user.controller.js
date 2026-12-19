@@ -16,8 +16,13 @@ const SUPER_ADMIN_SELECT = {
   id: true,
   name: true,
   username: true,
+  password: true,
   role: true,
   orgId: true,
+  emails: true,
+  mobile: true,
+  emailNotificationEnabled: true,
+  smsNotificationEnabled: true,
   isActive: true,
   lastLoginAt: true,
   createdAt: true,
@@ -64,6 +69,7 @@ const formatAdmin = (admin) => ({
   id: admin.id,
   name: admin.name,
   username: admin.username,
+  password: admin.password,
   role: admin.role,
   orgId: admin.orgId,
   emails: admin.emails ?? [],
@@ -433,6 +439,15 @@ export const createSuperAdmin = async (req, res, next) => {
       return res.status(400).json({ success: false, message: passwordParsed.error });
     }
 
+    const notifParsed = parseNotificationFields(req.body);
+    if (notifParsed.error) {
+      return res.status(400).json({ success: false, message: notifParsed.error });
+    }
+    const consistencyError = validateMergedNotificationSettings(notifParsed.data);
+    if (consistencyError) {
+      return res.status(400).json({ success: false, message: consistencyError });
+    }
+
     const available = await ensureUsernameAvailable(usernameParsed.value);
     if (!available) {
       return res.status(409).json({ success: false, message: 'Username already taken.' });
@@ -446,6 +461,10 @@ export const createSuperAdmin = async (req, res, next) => {
         role: 'SUPER_ADMIN',
         orgId: null,
         createdById: req.user.id,
+        emails: notifParsed.data.emails ?? [],
+        mobile: notifParsed.data.mobile ?? null,
+        emailNotificationEnabled: notifParsed.data.emailNotificationEnabled ?? false,
+        smsNotificationEnabled: notifParsed.data.smsNotificationEnabled ?? false,
       },
       select: SUPER_ADMIN_SELECT,
     });
@@ -487,20 +506,52 @@ export const updateSuperAdmin = async (req, res, next) => {
       data.username = usernameParsed.value;
     }
 
+    const notifParsed = parseNotificationFields(req.body);
+    if (notifParsed.error) {
+      return res.status(400).json({ success: false, message: notifParsed.error });
+    }
+    const hasNotifUpdates = Object.keys(notifParsed.data).length > 0;
+    Object.assign(data, notifParsed.data);
+
     if (Object.keys(data).length === 0) {
       return res.status(400).json({
         success: false,
-        message: 'At least one editable field (name or username) is required.',
+        message: 'At least one editable field is required.',
       });
     }
 
     const existing = await prisma.user.findUnique({
       where: { id },
-      select: { id: true, role: true },
+      select: {
+        id: true,
+        role: true,
+        emails: true,
+        mobile: true,
+        emailNotificationEnabled: true,
+        smsNotificationEnabled: true,
+      },
     });
 
     if (!existing || existing.role !== 'SUPER_ADMIN') {
       return res.status(404).json({ success: false, message: 'Super admin not found.' });
+    }
+
+    if (hasNotifUpdates) {
+      const consistencyError = validateMergedNotificationSettings({
+        emails: notifParsed.data.emails !== undefined ? notifParsed.data.emails : existing.emails,
+        mobile: notifParsed.data.mobile !== undefined ? notifParsed.data.mobile : existing.mobile,
+        emailNotificationEnabled:
+          notifParsed.data.emailNotificationEnabled !== undefined
+            ? notifParsed.data.emailNotificationEnabled
+            : existing.emailNotificationEnabled,
+        smsNotificationEnabled:
+          notifParsed.data.smsNotificationEnabled !== undefined
+            ? notifParsed.data.smsNotificationEnabled
+            : existing.smsNotificationEnabled,
+      });
+      if (consistencyError) {
+        return res.status(400).json({ success: false, message: consistencyError });
+      }
     }
 
     if (data.username !== undefined) {
@@ -591,6 +642,79 @@ export const updateSuperAdminStatus = async (req, res, next) => {
       return res.status(409).json({
         success: false,
         message: 'Conflict while updating super admin status. Please retry.',
+      });
+    }
+    return next(err);
+  }
+};
+
+export const deleteSuperAdmin = async (req, res, next) => {
+  try {
+    const id = parsePositiveIntParam(req.params.id);
+    if (!id) {
+      return res.status(400).json({ success: false, message: 'Invalid user ID.' });
+    }
+
+    if (id === req.user.id) {
+      return res.status(403).json({
+        success: false,
+        message: 'Cannot delete your own account.',
+      });
+    }
+
+    const outcome = await prisma.$transaction(
+      async (tx) => {
+        const existing = await tx.user.findUnique({
+          where: { id },
+          select: { id: true, role: true, isActive: true },
+        });
+
+        if (!existing || existing.role !== 'SUPER_ADMIN') {
+          return { status: 404, message: 'Super admin not found.' };
+        }
+
+        if (existing.isActive) {
+          const activeCount = await tx.user.count({
+            where: { role: 'SUPER_ADMIN', isActive: true },
+          });
+          if (activeCount <= 1) {
+            return {
+              status: 409,
+              message: 'At least one active SUPER_ADMIN must remain.',
+            };
+          }
+        }
+
+        const commandCount = await tx.deviceCommand.count({
+          where: { requestedById: id },
+        });
+        if (commandCount > 0) {
+          return {
+            status: 409,
+            message:
+              'Cannot delete account because it has requested device commands. Deactivate it instead.',
+          };
+        }
+
+        await tx.user.delete({ where: { id } });
+        return { status: 200, data: { id } };
+      },
+      { isolationLevel: Prisma.TransactionIsolationLevel.Serializable }
+    );
+
+    if (outcome.status !== 200) {
+      return res.status(outcome.status).json({
+        success: false,
+        message: outcome.message,
+      });
+    }
+
+    return res.status(200).json({ success: true, data: outcome.data });
+  } catch (err) {
+    if (isSerializationConflict(err)) {
+      return res.status(409).json({
+        success: false,
+        message: 'Conflict while deleting super admin. Please retry.',
       });
     }
     return next(err);
@@ -961,6 +1085,47 @@ export const updateAdminStatus = async (req, res, next) => {
     });
 
     return res.status(200).json({ success: true, data: formatAdmin(updated) });
+  } catch (err) {
+    return next(err);
+  }
+};
+
+export const deleteAdmin = async (req, res, next) => {
+  try {
+    const id = parsePositiveIntParam(req.params.id);
+    if (!id) {
+      return res.status(400).json({ success: false, message: 'Invalid user ID.' });
+    }
+
+    if (id === req.user.id) {
+      return res.status(403).json({
+        success: false,
+        message: 'Cannot delete your own account.',
+      });
+    }
+
+    const existing = await prisma.user.findUnique({
+      where: { id },
+      select: { id: true, role: true },
+    });
+
+    if (!existing || existing.role !== 'ADMIN') {
+      return res.status(404).json({ success: false, message: 'Admin not found.' });
+    }
+
+    const commandCount = await prisma.deviceCommand.count({
+      where: { requestedById: id },
+    });
+    if (commandCount > 0) {
+      return res.status(409).json({
+        success: false,
+        message:
+          'Cannot delete account because it has requested device commands. Deactivate it instead.',
+      });
+    }
+
+    await prisma.user.delete({ where: { id } });
+    return res.status(200).json({ success: true, data: { id } });
   } catch (err) {
     return next(err);
   }
@@ -1357,6 +1522,55 @@ export const updateUserStatus = async (req, res, next) => {
 
     const [enriched] = await attachUserAccessDetails(prisma, [updated]);
     return res.status(200).json({ success: true, data: enriched });
+  } catch (err) {
+    return next(err);
+  }
+};
+
+export const deleteUser = async (req, res, next) => {
+  try {
+    const id = parsePositiveIntParam(req.params.id);
+    if (!id) {
+      return res.status(400).json({ success: false, message: 'Invalid user ID.' });
+    }
+
+    if (id === req.user.id) {
+      return res.status(403).json({
+        success: false,
+        message: 'Cannot delete your own account.',
+      });
+    }
+
+    const existing = await prisma.user.findUnique({
+      where: { id },
+      select: { id: true, role: true, orgId: true },
+    });
+
+    if (!existing || existing.role !== 'USER') {
+      return res.status(404).json({ success: false, message: 'User not found.' });
+    }
+
+    if (req.user.role === 'ADMIN') {
+      const allowed =
+        existing.orgId !== null && (await checkAdminOrgAccess(req.user, existing.orgId));
+      if (!allowed) {
+        return res.status(404).json({ success: false, message: 'User not found.' });
+      }
+    }
+
+    const commandCount = await prisma.deviceCommand.count({
+      where: { requestedById: id },
+    });
+    if (commandCount > 0) {
+      return res.status(409).json({
+        success: false,
+        message:
+          'Cannot delete account because it has requested device commands. Deactivate it instead.',
+      });
+    }
+
+    await prisma.user.delete({ where: { id } });
+    return res.status(200).json({ success: true, data: { id } });
   } catch (err) {
     return next(err);
   }

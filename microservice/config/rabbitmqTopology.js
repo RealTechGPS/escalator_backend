@@ -16,6 +16,12 @@ function buildTopology(rabbitmqConfig) {
     notifyDlq: `${rabbitmqConfig.notifyQueue}.dlq`,
     notifyRoutingKey: 'alert',
     notifyDlqRoutingKey: 'alert.dlq',
+    commandExchange: rabbitmqConfig.commandExchange || 'escalator.commands',
+    commandDlxExchange: `${rabbitmqConfig.commandExchange || 'escalator.commands'}.dlx`,
+    commandQueue: rabbitmqConfig.commandQueue || 'escalator.commands',
+    commandDlq: `${rabbitmqConfig.commandQueue || 'escalator.commands'}.dlq`,
+    commandRoutingKey: 'command',
+    commandDlqRoutingKey: 'command.dlq',
   };
 }
 
@@ -65,8 +71,24 @@ async function assertNotifyTopology(channel, rabbitmqConfig) {
   return t;
 }
 
+async function assertCommandTopology(channel, rabbitmqConfig) {
+  const t = buildTopology(rabbitmqConfig);
+
+  await channel.assertExchange(t.commandExchange, 'direct', { durable: true });
+  await channel.assertExchange(t.commandDlxExchange, 'direct', { durable: true });
+
+  await channel.assertQueue(t.commandDlq, { durable: true });
+  await channel.bindQueue(t.commandDlq, t.commandDlxExchange, t.commandDlqRoutingKey);
+
+  await channel.assertQueue(t.commandQueue, queueArgs(t.commandDlxExchange, t.commandDlqRoutingKey));
+  await channel.bindQueue(t.commandQueue, t.commandExchange, t.commandRoutingKey);
+
+  return t;
+}
+
 module.exports = {
   buildTopology,
   assertIngressTopology,
   assertNotifyTopology,
+  assertCommandTopology,
 };

@@ -7,6 +7,7 @@
     "start:producer": "node producer/mqtt-producer.js",
     "start:consumer": "node consumer/rabbitmq-consumer.js",
     "start:notifier": "node notification/pushNotification.js",
+    "start:command-publisher": "node command-publisher/command-publisher.js",
     "test": "node test/run-tests.js"
   },
   "dependencies": {

@@ -24,6 +24,17 @@ const formatUser = (user, { includeNotifications = false } = {}) => {
       : null;
   }
 
+  if (user.role === 'ADMIN') {
+    payload.orgs = (user.adminOrgs ?? [])
+      .map((entry) => entry.org)
+      .filter(Boolean)
+      .map((org) => ({
+        id: org.id,
+        name: org.name,
+        isActive: Boolean(org.isActive),
+      }));
+  }
+
   if (includeNotifications) {
     payload.emails = user.emails ?? [];
     payload.mobile = user.mobile ?? null;
@@ -74,6 +85,18 @@ export const login = async (req, res, next) => {
             id: true,
             name: true,
             isActive: true,
+          },
+        },
+        adminOrgs: {
+          orderBy: { org: { name: 'asc' } },
+          select: {
+            org: {
+              select: {
+                id: true,
+                name: true,
+                isActive: true,
+              },
+            },
           },
         },
       },

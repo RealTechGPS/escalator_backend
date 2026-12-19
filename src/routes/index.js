@@ -1,5 +1,6 @@
 import { Router } from 'express';
 import { prisma } from '../config/prisma.js';
+import alertRoutes from './alert.routes.js';
 import authRoutes from './auth.routes.js';
 import deviceRoutes from './device.routes.js';
 import organizationRoutes from './organization.routes.js';
@@ -28,6 +29,7 @@ router.get('/health', async (req, res) => {
   }
 });
 
+router.use('/alerts', alertRoutes);
 router.use('/auth', authRoutes);
 router.use('/devices', deviceRoutes);
 router.use('/organizations', organizationRoutes);

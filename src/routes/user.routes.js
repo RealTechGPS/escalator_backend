@@ -2,6 +2,9 @@ import { Router } from 'express';
 import {
   createAdmin,
   createSuperAdmin,
+  deleteAdmin,
+  deleteSuperAdmin,
+  deleteUser,
   getAdminById,
   getSuperAdminById,
   listAdmins,
@@ -29,6 +32,7 @@ superAdminRoutes.get('/:id', getSuperAdminById);
 superAdminRoutes.post('/', createSuperAdmin);
 superAdminRoutes.patch('/:id', updateSuperAdmin);
 superAdminRoutes.patch('/:id/status', updateSuperAdminStatus);
+superAdminRoutes.delete('/:id', deleteSuperAdmin);
 
 export const adminRoutes = Router();
 adminRoutes.use(requireAuth, requireRole('SUPER_ADMIN'));
@@ -38,6 +42,7 @@ adminRoutes.post('/', createAdmin);
 adminRoutes.patch('/:id', updateAdmin);
 adminRoutes.put('/:id/organizations', replaceAdminOrganizations);
 adminRoutes.patch('/:id/status', updateAdminStatus);
+adminRoutes.delete('/:id', deleteAdmin);
 
 export const userRoutes = Router();
 userRoutes.use(requireAuth, requireRole('SUPER_ADMIN', 'ADMIN'));
@@ -48,4 +53,5 @@ userRoutes.get('/:id', getUserById);
 userRoutes.post('/', createUser);
 userRoutes.patch('/:id', updateUser);
 userRoutes.patch('/:id/status', updateUserStatus);
+userRoutes.delete('/:id', deleteUser);
 userRoutes.patch('/:id/password', resetUserPassword);

@@ -1,6 +1,7 @@
 import { Router } from 'express';
 import {
   createOrganization,
+  deleteOrganization,
   getOrganizationById,
   listOrganizations,
   updateOrganization,
@@ -17,5 +18,6 @@ router.get('/:id', requireRole('SUPER_ADMIN', 'ADMIN'), getOrganizationById);
 router.post('/', requireRole('SUPER_ADMIN'), createOrganization);
 router.patch('/:id', requireRole('SUPER_ADMIN'), updateOrganization);
 router.patch('/:id/status', requireRole('SUPER_ADMIN'), updateOrganizationStatus);
+router.delete('/:id', requireRole('SUPER_ADMIN'), deleteOrganization);
 
 export default router;

@@ -138,8 +138,45 @@ function loadNotifierConfig() {
   };
 }
 
+function loadCommandPublisherConfig() {
+  const commandToken = requiredString('MQTT_COMMAND_TOKEN');
+  const producerClientId = optionalString('MQTT_CLIENT_ID', '').trim();
+  const commandClientId = optionalString(
+    'MQTT_COMMAND_CLIENT_ID',
+    'escalator-command-publisher'
+  ).trim();
+
+  if (!commandClientId) {
+    throw new Error('Environment variable MQTT_COMMAND_CLIENT_ID cannot be empty');
+  }
+  if (producerClientId && commandClientId === producerClientId) {
+    throw new Error(
+      'Environment variable MQTT_COMMAND_CLIENT_ID must differ from MQTT_CLIENT_ID'
+    );
+  }
+
+  return {
+    databaseUrl: requiredString('DATABASE_URL'),
+    mqtt: {
+      host: requiredString('MQTT_HOST'),
+      port: parsePositiveInt('MQTT_PORT'),
+      username: optionalString('MQTT_USERNAME', '') || undefined,
+      password: optionalString('MQTT_PASSWORD', '') || undefined,
+      clientId: commandClientId,
+      commandToken,
+    },
+    rabbitmq: {
+      url: requiredString('RABBITMQ_URL'),
+      commandExchange: optionalString('RABBITMQ_COMMAND_EXCHANGE', 'escalator.commands').trim(),
+      commandQueue: optionalString('RABBITMQ_COMMAND_QUEUE', 'escalator.commands').trim(),
+    },
+    debugLog: process.env.DEBUG_LOG === 'true',
+  };
+}
+
 module.exports = {
   loadProducerConfig,
   loadConsumerConfig,
   loadNotifierConfig,
+  loadCommandPublisherConfig,
 };

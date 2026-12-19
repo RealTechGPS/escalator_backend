@@ -26,6 +26,17 @@ Summary of all endpoint changes since the 40-endpoint baseline used for the Word
    - **`lastHealthAt` & `lastHealth`:** All 9 device responses now include `lastHealthAt` (`Date | null`) alongside `lastSeenAt` (`Date | null`). `lastHealth` (`Json | null`) is included ONLY in `GET /api/devices/:id` when called by `SUPER_ADMIN` (`ADMIN` never receives `lastHealth` or `streamUrl`).
    - **`serialNo` validation (`POST /api/devices`, `PATCH /api/devices/:id`):** Explicitly trims `serialNo` and rejects empty strings, whitespace, `/`, `+`, and `#` (`400` `"Serial number cannot contain whitespace or the characters /, +, or #."`) before enforcing 3 to 64 characters (`/^[A-Za-z0-9._-]+$/`).
    - **`serialNo` lock (`PATCH /api/devices/:id`):** Locks the device row with `SELECT ... FOR UPDATE` and blocks changing `serialNo` (`409` `"Cannot change serialNo after the device has been assigned or has alerts or commands."`) once the device has any `DeviceAssignment`, `Alert`, or `DeviceCommand` rows.
+7. **Super Admins, Admins & Users — `password` field in list/get responses**
+   - `GET /api/super-admins`, `GET /api/super-admins/:id`, `GET /api/admins`, `GET /api/admins/:id`, `GET /api/users`, and `GET /api/users/:id` now include `password` (`string`, plain text per schema project decision). Access scoping is unchanged (`SUPER_ADMIN` accesses all three; `ADMIN` only sees `USER`s in assigned organizations).
+8. **Alerts & SFTP Media Proxy — 5 new endpoints (`/api/alerts`)**
+   - Added `GET /api/alerts`, `GET /api/alerts/summary`, `GET /api/alerts/:id`, `GET /api/alerts/:id/image`, and `GET /api/alerts/:id/video` scoped by `getAlertFilter(user)` in `src/utils/access.js` (out-of-scope IDs and filters return `404`).
+   - Added optional `SFTP_*` environment variables (names only): `SFTP_HOST`, `SFTP_PORT`, `SFTP_USERNAME`, `SFTP_PASSWORD`, `SFTP_BASE_PATH`, `SFTP_IMAGE_DIR`, `SFTP_VIDEO_DIR`, `SFTP_TIMEOUT_MS`, `SFTP_MAX_CONNECTIONS`, `SFTP_HOST_KEY_SHA256` (accepts hex with or without colons, or base64, with or without `SHA256:` prefix).
+9. **Device Commands & SUPER_ADMIN Notification Fields — 3 new endpoints (`/api/devices/:id/commands`)**
+   - Added `POST /api/devices/:id/commands`, `GET /api/devices/:id/commands/:requestId`, and `GET /api/devices/:id/commands` (`SUPER_ADMIN` only). In-flight `409` includes `data: { requestId }`.
+   - Added optional backend env vars (names only): `RABBITMQ_URL`, `RABBITMQ_COMMAND_EXCHANGE` (default `escalator.commands`), `RABBITMQ_COMMAND_QUEUE` (default `escalator.commands`), `COMMAND_RESPONSE_TIMEOUT_SECONDS` (default `60`).
+   - Added `emails`, `mobile`, `emailNotificationEnabled`, and `smsNotificationEnabled` to `SUPER_ADMIN` create/update/list/get responses using the same validation rules as Admins (`max 5` emails, switch requires data).
+10. **Devices — `lastHealth` in `GET /api/devices` for `SUPER_ADMIN`**
+   - `GET /api/devices` now includes `lastHealth` (`Json | null`) for `SUPER_ADMIN` callers only (used by the Device Health Monitor page). `ADMIN` callers continue to never receive `lastHealth` or `streamUrl`.
 
 ---
 
@@ -209,6 +220,17 @@ Summary of all endpoint changes since the 40-endpoint baseline used for the Word
   - `404`: `"Organization not found."`
   - `requireAuth` (`401`, `403`), `requireRole` (`403`)
 
+### `DELETE /api/organizations/:id`
+- **Allowed Roles:** `SUPER_ADMIN`
+- **Purpose:** Permanently delete an organization that has no `User`, `DeviceAssignment`, or `Alert` references (unused `Place` rows and `AdminOrg` links are removed inside the transaction).
+- **Path Params:** `id` (required positive 32-bit integer)
+- **Success Response (`200`):** `{ id }`
+- **Error Responses:**
+  - `400`: `"Invalid organization ID."`
+  - `404`: `"Organization not found."`
+  - `409`: `"Cannot delete organization because it has users, device assignments, or alerts. Deactivate it instead."`
+  - `requireAuth` (`401`, `403`), `requireRole` (`403`)
+
 ---
 
 ## 4. Places (`/api/places`)
@@ -319,6 +341,17 @@ Summary of all endpoint changes since the 40-endpoint baseline used for the Word
   - `404`: `"Super admin not found."`
   - `409`: `"At least one active SUPER_ADMIN must remain."`, `"Conflict while updating super admin status. Please retry."`
 
+### `DELETE /api/super-admins/:id`
+- **Allowed Roles:** `SUPER_ADMIN`
+- **Purpose:** Permanently delete another `SUPER_ADMIN` inside a `Serializable` transaction (blocks deleting the last active `SUPER_ADMIN` or an account with `DeviceCommand` history).
+- **Path Params:** `id` (required positive 32-bit integer)
+- **Success Response (`200`):** `{ id }`
+- **Error Responses:**
+  - `400`: `"Invalid user ID."`
+  - `403`: `"Cannot delete your own account."`
+  - `404`: `"Super admin not found."`
+  - `409`: `"At least one active SUPER_ADMIN must remain."`, `"Cannot delete account because it has requested device commands. Deactivate it instead."`, `"Conflict while deleting super admin. Please retry."`
+
 ---
 
 ## 6. Admins (`/api/admins`)
@@ -403,6 +436,17 @@ Summary of all endpoint changes since the 40-endpoint baseline used for the Word
   - `400`: `"Invalid user ID."`, `"isActive must be a boolean."`
   - `403`: `"Cannot deactivate your own account."` (plus `requireAuth`/`requireRole`)
   - `404`: `"Admin not found."`
+
+### `DELETE /api/admins/:id`
+- **Allowed Roles:** `SUPER_ADMIN`
+- **Purpose:** Permanently delete an `ADMIN` account (`AdminOrg`, `PlaceAccess`, `DeviceAccess`, `FcmToken` cascade; nullable audit FKs set to `null`).
+- **Path Params:** `id` (required positive 32-bit integer)
+- **Success Response (`200`):** `{ id }`
+- **Error Responses:**
+  - `400`: `"Invalid user ID."`
+  - `403`: `"Cannot delete your own account."`
+  - `404`: `"Admin not found."`
+  - `409`: `"Cannot delete account because it has requested device commands. Deactivate it instead."`
 
 ---
 
@@ -517,6 +561,17 @@ Summary of all endpoint changes since the 40-endpoint baseline used for the Word
   - `400`: `"Invalid user ID."`, `"isActive must be a boolean."`
   - `403`: `"Cannot deactivate your own account."` (plus `requireAuth`/`requireRole`)
   - `404`: `"User not found."` (also when `ADMIN` targets non-`USER` or out-of-scope `USER`)
+
+### `DELETE /api/users/:id`
+- **Allowed Roles:** `SUPER_ADMIN`, `ADMIN` (`ADMIN` scoped to `USER` accounts in `AdminOrg`)
+- **Purpose:** Permanently delete a `USER` account (`PlaceAccess`, `DeviceAccess`, `FcmToken` cascade; nullable audit FKs set to `null`).
+- **Path Params:** `id` (required positive 32-bit integer)
+- **Success Response (`200`):** `{ id }`
+- **Error Responses:**
+  - `400`: `"Invalid user ID."`
+  - `403`: `"Cannot delete your own account."`
+  - `404`: `"User not found."` (also when `ADMIN` targets non-`USER` or out-of-scope `USER`)
+  - `409`: `"Cannot delete account because it has requested device commands. Deactivate it instead."`
 
 ### `PATCH /api/users/:id/password`
 - **Allowed Roles:** `SUPER_ADMIN`, `ADMIN` (`SUPER_ADMIN` can reset any other account; `ADMIN` can reset only `USER` accounts in `AdminOrg`)
@@ -731,4 +786,167 @@ Setting the same status again always returns `200`. Any transition not marked `2
 | Admins | `/api/admins` | 6 |
 | Users | `/api/users` | 8 |
 | Devices | `/api/devices` | 9 |
+| Alerts | `/api/alerts` | 5 (5 new endpoints) |
+| Device Commands | `/api/devices/:id/commands` | 3 (3 new endpoints) |
 | **Total** | | **40** |
+
+---
+
+## 9. Alerts (`/api/alerts`)
+
+Read-only alert listing, aggregations, detail view, and SFTP media streaming proxy.
+
+- **Scope (`src/utils/access.js` → `getAlertFilter(user)`):**
+  - `SUPER_ADMIN`: all alerts.
+  - `ADMIN`: alerts whose stored `orgId` is in their `AdminOrg` rows.
+  - `USER`: alerts in their own `orgId`; `accessType: "ALL"` sees all org alerts, `accessType: "SELECTED"` sees alerts whose stored `placeId` is in `PlaceAccess` OR whose stored `deviceId` is in `DeviceAccess`.
+  - Historical alerts remain visible even if the device was later returned or reassigned.
+  - Out-of-scope alert IDs and `ADMIN` out-of-scope `orgId` filters return **`404`**.
+- **Sensitive fields:** `imagePath` and `videoPath` are **never** returned by any endpoint. `rawPayload` is returned **only** by `GET /api/alerts/:id` when called by `SUPER_ADMIN`.
+- **Optional SFTP env vars (names only):** `SFTP_HOST`, `SFTP_PORT` (default `22`), `SFTP_USERNAME`, `SFTP_PASSWORD`, `SFTP_BASE_PATH` (default `/ftp/RTGAIESC`), `SFTP_IMAGE_DIR` (default `Images`), `SFTP_VIDEO_DIR` (default `Videos`), `SFTP_TIMEOUT_MS` (default `10000`), `SFTP_MAX_CONNECTIONS` (default `5`), `SFTP_HOST_KEY_SHA256` (optional; accepts hex with or without colons, or base64, with or without `SHA256:` prefix; logs a one-time startup warning when unset while SFTP is enabled).
+
+### `GET /api/alerts`
+- **Allowed Roles:** `SUPER_ADMIN`, `ADMIN`, `USER`
+- **Query Params:**
+  - `orgId` (optional positive int; ignored for `USER`; `ADMIN` out-of-scope → `404`)
+  - `placeId` (optional positive int)
+  - `deviceId` (optional positive int)
+  - `type` (optional `AlertType`: `RUNNING_EMPTY | PERSON_WAITING_IDLE | ESCALATOR_USED_AS_STAIRS | WALKING_DURING_MAINTENANCE | LIFT_EMERGENCY | MAINTENANCE_DETECTED | OTHER`)
+  - `severity` (optional `AlertSeverity`: `INFO | WARNING | CRITICAL`)
+  - `from`, `to` (optional ISO-8601 date/datetime strings filtering `occurredAt`; `from > to` → `400`)
+  - `page` (optional positive int, default `1`; very large page returns empty `items`)
+  - `limit` (optional positive int, default `20`, max `100`)
+- **Sort:** `occurredAt desc, id desc`
+- **Success (`200`):**
+  ```json
+  {
+    "success": true,
+    "data": {
+      "items": [
+        {
+          "id": 42,
+          "eventId": "evt_1001",
+          "scenario": 4,
+          "operatingMode": "lift",
+          "type": "LIFT_EMERGENCY",
+          "severity": "CRITICAL",
+          "title": "Lift Emergency",
+          "description": "Distress signal detected",
+          "occurredAt": "2026-12-19T05:10:00.000Z",
+          "receivedAt": "2026-12-19T05:10:02.000Z",
+          "notifiedAt": "2026-12-19T05:10:04.000Z",
+          "acknowledgedAt": null,
+          "org": { "id": 1, "name": "Central Mall" },
+          "place": { "id": 2, "name": "Lift 1", "type": "LIFT" },
+          "device": { "id": 3, "serialNo": "RTGAIESC001", "name": "Lift 1 Cam" },
+          "hasImage": true,
+          "hasVideo": true
+        }
+      ],
+      "pagination": { "page": 1, "limit": 20, "total": 1, "totalPages": 1 }
+    }
+  }
+  ```
+- **Errors:** `400` (invalid `page`, `limit`, `orgId`, `placeId`, `deviceId`, `type`, `severity`, `from`, `to`, or `from > to`), `401`, `403`, `404` (`ADMIN` out-of-scope `orgId`).
+
+### `GET /api/alerts/summary`
+- **Allowed Roles:** `SUPER_ADMIN`, `ADMIN`, `USER`
+- **Query Params:** `from`, `to` (optional ISO-8601 dates on `occurredAt`; default last 7 days ending at `now`; `from > to` → `400`), `orgId` (`SUPER_ADMIN`/`ADMIN` only; ignored for `USER`; `ADMIN` out-of-scope → `404`).
+- **Success (`200`):** Aggregated using PostgreSQL `count` / `groupBy`:
+  ```json
+  {
+    "success": true,
+    "data": {
+      "total": 12,
+      "bySeverity": { "INFO": 3, "WARNING": 5, "CRITICAL": 4 },
+      "byType": {
+        "RUNNING_EMPTY": 2,
+        "PERSON_WAITING_IDLE": 3,
+        "ESCALATOR_USED_AS_STAIRS": 2,
+        "WALKING_DURING_MAINTENANCE": 1,
+        "LIFT_EMERGENCY": 3,
+        "MAINTENANCE_DETECTED": 1,
+        "OTHER": 0
+      },
+      "last24h": { "total": 4, "critical": 2 },
+      "topPlaces": [
+        { "id": 2, "name": "Lift 1", "type": "LIFT", "count": 6 }
+      ]
+    }
+  }
+  ```
+- **Errors:** `400`, `401`, `403`, `404` (`ADMIN` out-of-scope `orgId`).
+
+### `GET /api/alerts/:id`
+- **Allowed Roles:** `SUPER_ADMIN`, `ADMIN`, `USER`
+- **Success (`200`):** Same fields as a list item, plus `rawPayload` (`Json | null`) **only** when called by `SUPER_ADMIN`.
+- **Errors:** `400` (`"Invalid alert ID."`), `401`, `403`, `404` (`"Alert not found."`).
+
+### `GET /api/alerts/:id/image`
+- **Allowed Roles:** `SUPER_ADMIN`, `ADMIN`, `USER` (cookie auth, same scope as `GET /api/alerts/:id`)
+- **Behavior:** Streams the alert image from SFTP strictly under `<SFTP_BASE_PATH>/<Device.serialNo>/`. Sets `Content-Type`, `Content-Length`, `Accept-Ranges: bytes`, `Content-Disposition: inline`, `Cache-Control: private, max-age=60`. Supports single byte `Range` (`206` + `Content-Range`; invalid → `416`).
+- **Errors:** `400` (invalid ID), `401`, `403`, `404` (alert not found / out-of-scope / no image path stored / file missing on SFTP), `416` (invalid range), `502` (SFTP connect/auth/timeout/stream error, generic message only), `503` (SFTP not configured or `SFTP_MAX_CONNECTIONS` reached).
+
+### `GET /api/alerts/:id/video`
+- **Allowed Roles:** `SUPER_ADMIN`, `ADMIN`, `USER` (cookie auth, same scope as `GET /api/alerts/:id`)
+- **Behavior:** Same streaming, headers, `Range` seeking (`206` / `416`), concurrency cap, and error contract as `GET /api/alerts/:id/image`, using `videoPath` and `SFTP_VIDEO_DIR`.
+- **Errors:** `400`, `401`, `403`, `404`, `416`, `502`, `503`.
+
+---
+
+## 10. Device Commands (`/api/devices/:id/commands`)
+
+Outbound commands (`DEVICE_STATUS`, `CAMERA_TEMP_URL`) queued via RabbitMQ (`escalator.commands`) to the microservice `command-publisher` worker. The hardware command token (`MQTT_COMMAND_TOKEN`) lives **only** in the microservice environment and never appears in the backend, database, logs, or API responses.
+
+- **New optional backend env vars (names only):** `RABBITMQ_URL`, `RABBITMQ_COMMAND_EXCHANGE` (default `escalator.commands`), `RABBITMQ_COMMAND_QUEUE` (default `escalator.commands`), `COMMAND_RESPONSE_TIMEOUT_SECONDS` (default `60`).
+- **Super Admin notification fields:** `POST /api/super-admins`, `PATCH /api/super-admins/:id`, `GET /api/super-admins`, and `GET /api/super-admins/:id` now accept/return `emails` (`string[]`, max 5 unique), `mobile` (`string | null`, 10–15 digits), `emailNotificationEnabled` (`boolean`), and `smsNotificationEnabled` (`boolean`) using the same validation rules as Admins (`400` if a switch is enabled without data).
+
+### `POST /api/devices/:id/commands`
+- **Allowed Roles:** `SUPER_ADMIN`
+- **Request Body:** `{ "command": "DEVICE_STATUS" | "CAMERA_TEMP_URL" }`
+- **Rules:**
+  - Inside a transaction with `pg_advisory_xact_lock(deviceId)`: verifies device exists (`404`), `device.status === "ASSIGNED"` (`409`), and no command with the same `(deviceId, command)` is in `PENDING`, `RECEIVED`, `ACCEPTED`, or `PROCESSING` (`409` with `data: { requestId }` so the frontend can resume polling).
+  - Generates `requestId` server-side (`web-<epochMs>-<6 random hex>`), sets `deadlineAt = now + COMMAND_RESPONSE_TIMEOUT_SECONDS`, commits the `PENDING` row **before** publishing `{ commandId, requestId }` with `mandatory: true` and publisher confirms.
+  - If RabbitMQ publish fails, times out, or is unroutable: marks the row `FAILED` with `errorCode: "QUEUE_UNAVAILABLE"` and returns **`503`**.
+- **Success (`202`):**
+  ```json
+  {
+    "success": true,
+    "data": {
+      "id": 15,
+      "requestId": "web-1766123456789-a1b2c3",
+      "deviceId": 3,
+      "command": "DEVICE_STATUS",
+      "status": "PENDING",
+      "step": null,
+      "errorCode": null,
+      "requestedAt": "2026-12-19T05:30:00.000Z",
+      "respondedAt": null,
+      "completedAt": null,
+      "deadlineAt": "2026-12-19T05:31:00.000Z"
+    }
+  }
+  ```
+- **In-flight conflict (`409`):**
+  ```json
+  {
+    "success": false,
+    "message": "A DEVICE_STATUS command is already in progress for this device.",
+    "data": { "requestId": "web-1766123456789-a1b2c3" }
+  }
+  ```
+- **Errors:** `400` (invalid device ID or command), `401`, `403` (`ADMIN`/`USER`), `404` (device not found), `409` (device not `ASSIGNED` or in-flight command), `503` (command queue unavailable).
+
+### `GET /api/devices/:id/commands/:requestId`
+- **Allowed Roles:** `SUPER_ADMIN`
+- **URL-expiry rule:** For `DEVICE_STATUS`, returns `result` JSON as stored. For `CAMERA_TEMP_URL`, `result.url` is returned **only** while `status === "SUCCESS"` and `now < deadlineAt`; after expiry (or in any other status), `url` is stripped from `result`.
+- **Success (`200`):** Command fields plus `result`.
+- **Errors:** `400` (invalid device ID or `requestId`), `401`, `403`, `404` (command not found for this device).
+
+### `GET /api/devices/:id/commands`
+- **Allowed Roles:** `SUPER_ADMIN`
+- **Query Params:** `page` (default `1`), `limit` (default `20`, max `100`), optional `command` (`DEVICE_STATUS | CAMERA_TEMP_URL`), optional `status` (`CommandStatus`).
+- **Sort:** `requestedAt desc, id desc`
+- **Behavior:** **Never** includes `result` (or any URL) for `CAMERA_TEMP_URL` items. `DEVICE_STATUS` items include `result`.
+- **Success (`200`):** `{ success: true, data: { items, pagination: { page, limit, total, totalPages } } }`.
+- **Errors:** `400`, `401`, `403`, `404` (device not found).

@@ -56,6 +56,18 @@ export const requireAuth = async (req, res, next) => {
             isActive: true,
           },
         },
+        adminOrgs: {
+          orderBy: { org: { name: 'asc' } },
+          select: {
+            org: {
+              select: {
+                id: true,
+                name: true,
+                isActive: true,
+              },
+            },
+          },
+        },
       },
     });
 

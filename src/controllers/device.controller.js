@@ -1,4 +1,5 @@
 import { prisma } from '../config/prisma.js';
+import { getDeviceFilter } from '../utils/access.js';
 import {
   checkAdminOrgAccess,
   escapeLikePattern,
@@ -10,6 +11,7 @@ const MAX_INT4 = 2147483647;
 const MAX_BULK_RETURN = 100;
 const SERIAL_NO_REGEX = /^[A-Za-z0-9._-]+$/;
 const DEVICE_STATUSES = new Set(['IN_STOCK', 'ASSIGNED', 'RETURNED', 'FAULTY', 'RETIRED']);
+const PLACE_TYPES = new Set(['LIFT', 'ESCALATOR']);
 const ASSIGNABLE_STATUSES = new Set(['IN_STOCK', 'RETURNED']);
 const ALLOWED_STREAM_PROTOCOLS = new Set(['http:', 'https:', 'rtsp:', 'rtsps:', 'rtmp:', 'rtmps:']);
 
@@ -262,6 +264,7 @@ export const listDevices = async (req, res, next) => {
       excludeStatus: rawExcludeStatus,
       orgId: rawOrgId,
       placeId: rawPlaceId,
+      placeType: rawPlaceType,
     } = req.query;
 
     const page = rawPage === undefined ? 1 : parsePositiveInt(rawPage);
@@ -345,6 +348,17 @@ export const listDevices = async (req, res, next) => {
       }
     }
 
+    let placeType = null;
+    if (rawPlaceType !== undefined && rawPlaceType !== '' && rawPlaceType !== 'ALL') {
+      if (typeof rawPlaceType !== 'string' || !PLACE_TYPES.has(rawPlaceType)) {
+        return res.status(400).json({
+          success: false,
+          message: 'Invalid placeType query parameter (must be LIFT or ESCALATOR).',
+        });
+      }
+      placeType = rawPlaceType;
+    }
+
     const where = {};
     if (status !== 'all') {
       where.status = status;
@@ -360,7 +374,16 @@ export const listDevices = async (req, res, next) => {
       ];
     }
 
-    if (req.user.role === 'ADMIN') {
+    if (req.user.role === 'USER') {
+      const scopeFilter = await getDeviceFilter(req.user);
+      where.AND = [...(where.AND ?? []), scopeFilter];
+      if (placeId !== null || placeType !== null) {
+        const activeAssignmentFilter = { returnedAt: null };
+        if (placeId !== null) activeAssignmentFilter.placeId = placeId;
+        if (placeType !== null) activeAssignmentFilter.place = { type: placeType };
+        where.AND.push({ assignments: { some: activeAssignmentFilter } });
+      }
+    } else if (req.user.role === 'ADMIN') {
       const assignedOrgIds = await getAdminAssignedOrgIds(req.user.id);
       if (orgId !== null && !assignedOrgIds.includes(orgId)) {
         return res.status(404).json({
@@ -404,15 +427,19 @@ export const listDevices = async (req, res, next) => {
       if (placeId !== null) {
         activeAssignmentFilter.placeId = placeId;
       }
+      if (placeType !== null) {
+        activeAssignmentFilter.place = { type: placeType };
+      }
 
       where.assignments = { some: activeAssignmentFilter };
       if (where.status === undefined) {
         where.status = 'ASSIGNED';
       }
-    } else if (orgId !== null || placeId !== null) {
+    } else if (orgId !== null || placeId !== null || placeType !== null) {
       const activeAssignmentFilter = { returnedAt: null };
       if (orgId !== null) activeAssignmentFilter.orgId = orgId;
       if (placeId !== null) activeAssignmentFilter.placeId = placeId;
+      if (placeType !== null) activeAssignmentFilter.place = { type: placeType };
       where.assignments = { some: activeAssignmentFilter };
     }
 
@@ -427,7 +454,10 @@ export const listDevices = async (req, res, next) => {
       prisma.device.count({ where }),
     ]);
 
-    const includeStreamUrl = req.user.role === 'SUPER_ADMIN';
+    const includeStreamUrl =
+      req.user.role === 'SUPER_ADMIN' || req.user.role === 'ADMIN' || req.user.role === 'USER';
+    const includeHealth =
+      req.user.role === 'SUPER_ADMIN' || req.user.role === 'ADMIN' || req.user.role === 'USER';
     const includeLastAssignment = req.user.role === 'SUPER_ADMIN';
 
     return res.status(200).json({
@@ -436,6 +466,7 @@ export const listDevices = async (req, res, next) => {
         items: rows.map((device) =>
           formatDevice(device, {
             includeStreamUrl,
+            includeHealth,
             includeHistory: false,
             includeLastAssignment,
           })
@@ -475,6 +506,28 @@ export const getDeviceById = async (req, res, next) => {
       });
     }
 
+    if (req.user.role === 'USER') {
+      const scopeFilter = await getDeviceFilter(req.user);
+      const scoped = await prisma.device.findFirst({
+        where: { id: deviceId, AND: [scopeFilter] },
+        select: DEVICE_SELECT,
+      });
+      if (!scoped) {
+        return res.status(404).json({
+          success: false,
+          message: 'Device not found.',
+        });
+      }
+      return res.status(200).json({
+        success: true,
+        data: formatDevice(scoped, {
+          includeStreamUrl: true,
+          includeHistory: false,
+          includeHealth: true,
+        }),
+      });
+    }
+
     if (req.user.role === 'ADMIN') {
       const active = (device.assignments || []).find((entry) => entry.returnedAt === null);
       if (device.status !== 'ASSIGNED' || !active) {
@@ -493,7 +546,7 @@ export const getDeviceById = async (req, res, next) => {
 
       return res.status(200).json({
         success: true,
-        data: formatDevice(device, { includeStreamUrl: false, includeHistory: false, includeHealth: false }),
+        data: formatDevice(device, { includeStreamUrl: true, includeHistory: false, includeHealth: true }),
       });
     }
 

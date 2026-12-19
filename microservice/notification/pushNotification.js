@@ -89,6 +89,10 @@ const RECIPIENT_SQL = {
             WHERE ao."userId" = u."id" AND ao."orgId" = $1
           )
         )
+        OR (
+          $4::"AlertSeverity" = 'CRITICAL'::"AlertSeverity"
+          AND u."role" = 'SUPER_ADMIN'::"Role"
+        )
       )
     ORDER BY u."id" ASC
   `,
@@ -197,6 +201,7 @@ function createNotifier(customConfig, customDeps = {}) {
       alert.orgId,
       alert.placeId,
       alert.deviceId,
+      alert.severity,
     ]);
     const recipients = recipientsRes.rows;
 

@@ -4,7 +4,8 @@ Standalone Node.js worker package located at `backend/microservice/` (keep schem
 
 1. **Producer** (`producer/mqtt-producer.js`) — subscribes to MQTT device topics (`+/events`, `+/responses`) at QoS 1, forwards messages into RabbitMQ with publish confirms, and withholds MQTT `PUBACK` until RabbitMQ confirms receipt.
 2. **Consumer** (`consumer/rabbitmq-consumer.js`) — consumes `escalator.events` and `escalator.responses`, runs PostgreSQL transactions via `pg`, deduplicates events, manages `Place.underMaintenance`, updates `DeviceCommand` state, runs background sweepers, and publishes `{ alertId }` notifications.
-3. **Notifier** (`notification/pushNotification.js`) — consumes `escalator.notifications`, checks severity and recipient permissions, dispatches FCM push, SMTP email, and DLT SMS alerts, cleans up invalid FCM tokens, and sets `Alert.notifiedAt`.
+3. **Notifier** (`notification/pushNotification.js`) — consumes `escalator.notifications`, checks severity and recipient permissions (including active `SUPER_ADMIN` accounts on `CRITICAL` alerts only), dispatches FCM push, SMTP email, and DLT SMS alerts, cleans up invalid FCM tokens, and sets `Alert.notifiedAt`.
+4. **Command Publisher** (`command-publisher/command-publisher.js`) — consumes `escalator.commands` (`prefetch: 10`), validates the `PENDING` `DeviceCommand` + `ASSIGNED` `Device` in PostgreSQL (`pg` Pool `max: 5`), attaches `MQTT_COMMAND_TOKEN`, publishes QoS 1 (`retain: false`) to `<serialNo>/command`, and waits for MQTT `PUBACK` before acking RabbitMQ. Never logs the token or payload.
 
 ## Architecture
 
@@ -54,6 +55,7 @@ All processes assert exchanges and queues with identical durable arguments (`x-d
 | `escalator.mqtt` | `events` | `escalator.events` | `escalator.mqtt.dlx` | `escalator.events.dlq` (`events.dlq`) |
 | `escalator.mqtt` | `responses` | `escalator.responses` | `escalator.mqtt.dlx` | `escalator.responses.dlq` (`responses.dlq`) |
 | `escalator.notify` | `alert` | `escalator.notifications` | `escalator.mqtt.dlx` | `escalator.notifications.dlq` (`alert.dlq`) |
+| `escalator.commands` | `command` | `escalator.commands` | `escalator.commands.dlx` | `escalator.commands.dlq` (`command.dlq`) |
 
 ### Poison-Message Retries and Dead-Letter Inspection
 
@@ -95,6 +97,10 @@ Copy `.env.example` to `.env` and fill in environment-specific values. Never com
 | `MQTT_CLIENT_ID` | Producer | Required | Fixed client ID used with `clean: false` |
 | `MQTT_EVENTS_TOPIC` | Producer | `+/events` | Event topic subscription |
 | `MQTT_RESPONSES_TOPIC` | Producer | `+/responses` | Response topic subscription |
+| `MQTT_COMMAND_TOKEN` | Command Publisher | Required | Secret token sent in outbound command payloads (never logged or stored in DB/backend) |
+| `MQTT_COMMAND_CLIENT_ID` | Command Publisher | `escalator-command-publisher` | Client ID (must differ from `MQTT_CLIENT_ID`) |
+| `RABBITMQ_COMMAND_EXCHANGE` | Command Publisher | `escalator.commands` | Direct exchange for outbound commands (also names `.dlx`) |
+| `RABBITMQ_COMMAND_QUEUE` | Command Publisher | `escalator.commands` | Command queue |
 | `RABBITMQ_URL` | All | Required | AMQP connection URL |
 | `RABBITMQ_EXCHANGE` | Producer, Consumer, Notifier | `escalator.mqtt` | Direct exchange for events/responses (also names `.dlx`) |
 | `RABBITMQ_EVENTS_QUEUE` | Producer, Consumer | `escalator.events` | Events queue |
@@ -130,6 +136,7 @@ cp .env.example .env
 npm run start:producer
 npm run start:consumer
 npm run start:notifier
+npm run start:command-publisher
 ```
 
 ## Docker Compose Reference
@@ -183,3 +190,4 @@ services:
 - **Temporary maintenance auto-clear**: Because the hardware contract does not emit a maintenance-cleared event, the consumer runs a sweeper every 5 minutes that sets `Place.underMaintenance = false` when `maintenanceSince` is older than `MAINTENANCE_AUTO_CLEAR_HOURS`.
 - **`Place.status` untouched**: Hardware events do not send a reliable running vs stopped signal yet, so `Place.status` (`UNKNOWN`, `WORKING`, `NOT_WORKING`) is not altered by incoming MQTT events.
 - **`INFO` notifications skipped**: With `NOTIFY_MIN_SEVERITY=WARNING`, scenarios `1` (`RUNNING_EMPTY`) and `5` (`MAINTENANCE_DETECTED`) are stored in PostgreSQL and marked `notifiedAt = NOW()` without dispatching push/email/SMS notifications.
+- **`SUPER_ADMIN` alert recipients**: Active `SUPER_ADMIN` users (regardless of `orgId = NULL` or empty access tables) receive notifications **only** when `Alert.severity = 'CRITICAL'`, respecting each user's configured FCM/email/SMS channels. `WARNING` and `INFO` alerts never notify `SUPER_ADMIN` accounts.

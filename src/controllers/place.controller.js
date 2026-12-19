@@ -1,4 +1,5 @@
 import { prisma } from '../config/prisma.js';
+import { getPlaceFilter } from '../utils/access.js';
 import {
   checkAdminOrgAccess,
   escapeLikePattern,
@@ -137,7 +138,10 @@ export const listPlaces = async (req, res, next) => {
       where.type = type;
     }
 
-    if (req.user.role === 'ADMIN') {
+    if (req.user.role === 'USER') {
+      const scopeFilter = await getPlaceFilter(req.user);
+      where.AND = [...(where.AND ?? []), scopeFilter];
+    } else if (req.user.role === 'ADMIN') {
       const assignedOrgIds = await getAdminAssignedOrgIds(req.user.id);
       if (orgId !== null) {
         if (!assignedOrgIds.includes(orgId)) {
@@ -214,6 +218,24 @@ export const getPlaceById = async (req, res, next) => {
       return res.status(404).json({
         success: false,
         message: 'Place not found.',
+      });
+    }
+
+    if (req.user.role === 'USER') {
+      const scopeFilter = await getPlaceFilter(req.user);
+      const scoped = await prisma.place.findFirst({
+        where: { id: placeId, AND: [scopeFilter] },
+        select: PLACE_WITH_ORG_SELECT,
+      });
+      if (!scoped) {
+        return res.status(404).json({
+          success: false,
+          message: 'Place not found.',
+        });
+      }
+      return res.status(200).json({
+        success: true,
+        data: formatPlaceWithOrg(scoped),
       });
     }
 

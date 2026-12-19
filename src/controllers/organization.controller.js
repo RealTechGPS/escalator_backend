@@ -672,6 +672,18 @@ export const updateOrganization = async (req, res, next) => {
         }
 
         if (parsedRemovePlaceIds.length > 0) {
+          const activeAssignmentRefs = await tx.deviceAssignment.count({
+            where: { placeId: { in: parsedRemovePlaceIds }, returnedAt: null },
+          });
+
+          if (activeAssignmentRefs > 0) {
+            return {
+              status: 409,
+              message:
+                'Cannot delete this location because a device is currently assigned. Return the device first, then try deleting the location.',
+            };
+          }
+
           const [assignmentRefs, alertRefs] = await Promise.all([
             tx.deviceAssignment.count({
               where: { placeId: { in: parsedRemovePlaceIds } },
@@ -685,7 +697,7 @@ export const updateOrganization = async (req, res, next) => {
             return {
               status: 409,
               message:
-                'Cannot remove a location that has device assignments or alerts. Deactivate it instead.',
+                'Cannot delete a location that has past device assignment history or alerts. Deactivate it instead.',
             };
           }
         }
@@ -871,6 +883,63 @@ export const updateOrganizationStatus = async (req, res, next) => {
     return res.status(200).json({
       success: true,
       data: updated,
+    });
+  } catch (err) {
+    return next(err);
+  }
+};
+
+export const deleteOrganization = async (req, res, next) => {
+  try {
+    const orgId = parsePositiveInt(req.params.id);
+    if (!orgId) {
+      return res.status(400).json({
+        success: false,
+        message: 'Invalid organization ID.',
+      });
+    }
+
+    const outcome = await prisma.$transaction(async (tx) => {
+      const existing = await tx.organization.findUnique({
+        where: { id: orgId },
+        select: { id: true },
+      });
+
+      if (!existing) {
+        return { status: 404, message: 'Organization not found.' };
+      }
+
+      const [userCount, assignmentCount, alertCount] = await Promise.all([
+        tx.user.count({ where: { orgId } }),
+        tx.deviceAssignment.count({ where: { orgId } }),
+        tx.alert.count({ where: { orgId } }),
+      ]);
+
+      if (userCount > 0 || assignmentCount > 0 || alertCount > 0) {
+        return {
+          status: 409,
+          message:
+            'Cannot delete organization because it has users, device assignments, or alerts. Deactivate it instead.',
+        };
+      }
+
+      // Delete unused places first because Place.orgId uses ON DELETE RESTRICT (PlaceAccess cascades).
+      await tx.place.deleteMany({ where: { orgId } });
+      await tx.organization.delete({ where: { id: orgId } });
+
+      return { status: 200, data: { id: orgId } };
+    });
+
+    if (outcome.status !== 200) {
+      return res.status(outcome.status).json({
+        success: false,
+        message: outcome.message,
+      });
+    }
+
+    return res.status(200).json({
+      success: true,
+      data: outcome.data,
     });
   } catch (err) {
     return next(err);

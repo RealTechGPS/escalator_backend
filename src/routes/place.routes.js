@@ -4,7 +4,7 @@ import { requireAuth, requireRole } from '../middlewares/auth.middleware.js';
 
 const router = Router();
 
-router.use(requireAuth, requireRole('SUPER_ADMIN', 'ADMIN'));
+router.use(requireAuth, requireRole('SUPER_ADMIN', 'ADMIN', 'USER'));
 
 router.get('/', listPlaces);
 router.get('/:id', getPlaceById);

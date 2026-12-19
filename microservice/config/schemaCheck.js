@@ -71,6 +71,11 @@ const NOTIFIER_REQUIRED_SCHEMA = {
   FcmToken: ['id', 'userId', 'token'],
 };
 
+const COMMAND_PUBLISHER_REQUIRED_SCHEMA = {
+  DeviceCommand: ['id', 'requestId', 'deviceId', 'command', 'status', 'deadlineAt'],
+  Device: ['id', 'serialNo', 'status'],
+};
+
 async function verifySchemaColumns(pool, requiredSchema, servicePrefix) {
   const tableNames = Object.keys(requiredSchema);
   const result = await pool.query(
@@ -113,5 +118,6 @@ async function verifySchemaColumns(pool, requiredSchema, servicePrefix) {
 module.exports = {
   CONSUMER_REQUIRED_SCHEMA,
   NOTIFIER_REQUIRED_SCHEMA,
+  COMMAND_PUBLISHER_REQUIRED_SCHEMA,
   verifySchemaColumns,
 };

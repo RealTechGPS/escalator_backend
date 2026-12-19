@@ -122,3 +122,45 @@ export const getDeviceFilter = async (user) => {
 
   return EMPTY_FILTER;
 };
+
+/** Build Prisma where clause scoping Alert records by caller role and access grants. */
+export const getAlertFilter = async (user) => {
+  if (!user || !user.role) {
+    return EMPTY_FILTER;
+  }
+
+  if (user.role === 'SUPER_ADMIN') {
+    return {};
+  }
+
+  if (user.role === 'ADMIN') {
+    const orgIds = await getAdminAssignedOrgIds(user.id);
+    if (orgIds.length === 0) {
+      return EMPTY_FILTER;
+    }
+    return { orgId: { in: orgIds } };
+  }
+
+  if (user.role === 'USER') {
+    const { accessType, orgId } = await resolveUserAccessContext(user);
+    if (!orgId) {
+      return EMPTY_FILTER;
+    }
+
+    if (accessType === 'ALL') {
+      return { orgId };
+    }
+
+    if (accessType === 'SELECTED') {
+      return {
+        orgId,
+        OR: [
+          { place: { userAccess: { some: { userId: user.id } } } },
+          { device: { userAccess: { some: { userId: user.id } } } },
+        ],
+      };
+    }
+  }
+
+  return EMPTY_FILTER;
+};
