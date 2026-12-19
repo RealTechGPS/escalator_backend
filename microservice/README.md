@@ -141,7 +141,7 @@ npm run start:command-publisher
 
 ## Docker Compose Reference
 
-`Dockerfile` defaults to `CMD ["node", "producer/mqtt-producer.js"]`. When running Compose from `backend/microservice/`, use `build: .` and `env_file: .env` (or `build: ./microservice` and `env_file: ./microservice/.env` if running Compose from `backend/`). Override `command` per service to run all three workers from the same image:
+`Dockerfile` defaults to `CMD ["node", "producer/mqtt-producer.js"]`. Use the included [docker-compose.yml](./docker-compose.yml) from `backend/microservice/` (`docker compose up -d --build`) to run RabbitMQ and all four workers from the same image:
 
 ```yaml
 services:
@@ -155,6 +155,7 @@ services:
       interval: 10s
       timeout: 5s
       retries: 10
+    restart: unless-stopped
 
   producer:
     build: .
@@ -177,6 +178,15 @@ services:
   notifier:
     build: .
     command: npm run start:notifier
+    env_file: .env
+    depends_on:
+      rabbitmq:
+        condition: service_healthy
+    restart: unless-stopped
+
+  command-publisher:
+    build: .
+    command: npm run start:command-publisher
     env_file: .env
     depends_on:
       rabbitmq:
