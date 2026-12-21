@@ -85,8 +85,9 @@ export const resolveAlertMediaPath = ({
     return null;
   }
 
-  // Strip one leading "<serialNo>/" segment so the serial number is not doubled.
-  if (relative.startsWith(`${trimmedSerial}/`)) {
+  // Strip one leading "<serialNo>/" segment case-insensitively so the serial number is not doubled.
+  // Final containment check below remains strict and case-sensitive against the DB serialNo.
+  if (relative.toLowerCase().startsWith(`${trimmedSerial.toLowerCase()}/`)) {
     relative = relative.slice(trimmedSerial.length + 1);
     if (!relative || relative === '.' || relative.startsWith('/')) {
       return null;

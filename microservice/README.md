@@ -110,6 +110,7 @@ Copy `.env.example` to `.env` and fill in environment-specific values. Never com
 | `RABBITMQ_PREFETCH` | Consumer, Notifier | `50` | AMQP channel prefetch count |
 | `DEBUG_LOG` | All | `false` | Log payloads when `true` (`url` redacted) |
 | `MAINTENANCE_AUTO_CLEAR_HOURS` | Consumer | `4` | Temporary auto-clear window for `underMaintenance` |
+| `MEDIA_BASE_PATH` | Consumer, Backfill | `/ftp/RTGAIESC` | Allowed absolute SFTP base path prefix stripped when storing relative media paths (matches backend `SFTP_BASE_PATH`) |
 | `NOTIFY_MIN_SEVERITY` | Notifier | `WARNING` | Minimum severity (`INFO`, `WARNING`, `CRITICAL`) |
 | `NOTIFY_TIMEZONE` | Notifier | `Asia/Kolkata` | IANA timezone for alert notification timestamps |
 | `FIREBASE_SERVICE_ACCOUNT_PATH` | Notifier | `notification/config/firebase/escalator-notification.json` | Path to Firebase Admin service account JSON |
@@ -137,6 +138,18 @@ npm run start:producer
 npm run start:consumer
 npm run start:notifier
 npm run start:command-publisher
+```
+
+## Backfilling Existing Alert Media Paths
+
+For historical alerts inserted before absolute path normalization was added, run the one-time backfill script from `backend/microservice/`:
+
+```bash
+# Dry run (default, read-only): prints scanned count, update count, null reason counts, and up to 5 samples
+node scripts/backfill-alert-media.js
+
+# Apply updates in a single PostgreSQL transaction (fills only NULL imagePath/videoPath columns)
+node scripts/backfill-alert-media.js --apply
 ```
 
 ## Docker Compose Reference

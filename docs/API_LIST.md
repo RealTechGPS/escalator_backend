@@ -950,3 +950,9 @@ Outbound commands (`DEVICE_STATUS`, `CAMERA_TEMP_URL`) queued via RabbitMQ (`esc
 - **Behavior:** **Never** includes `result` (or any URL) for `CAMERA_TEMP_URL` items. `DEVICE_STATUS` items include `result`.
 - **Success (`200`):** `{ success: true, data: { items, pagination: { page, limit, total, totalPages } } }`.
 - **Errors:** `400`, `401`, `403`, `404` (device not found).
+
+---
+
+## Changelog
+
+- **2026-12-21:** Alert media ingestion now accepts absolute device media paths strictly under `<MEDIA_BASE_PATH>/<deviceId>/` (case-insensitive `deviceId` match, preserving file name casing) and stores them as relative paths (e.g. `Images/<file>`, `Videos/<file>`). The backend SFTP resolver strips a leading `<serialNo>/` segment case-insensitively while keeping the final containment check strict and case-sensitive on `Device.serialNo`.

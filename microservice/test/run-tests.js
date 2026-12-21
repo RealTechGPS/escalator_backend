@@ -81,13 +81,13 @@ async function createTempFixtures(pool) {
 
   const orgActive = await pool.query(
     `INSERT INTO "Organization" ("name", "isActive", "updatedAt") VALUES ($1, true, NOW()) RETURNING "id"`,
-    [`Test Org Active ${suffix}`]
+    [`__test_Org Active ${suffix}`]
   );
   created.orgIds.push(orgActive.rows[0].id);
 
   const orgInactive = await pool.query(
     `INSERT INTO "Organization" ("name", "isActive", "updatedAt") VALUES ($1, false, NOW()) RETURNING "id"`,
-    [`Test Org Inactive ${suffix}`]
+    [`__test_Org Inactive ${suffix}`]
   );
   created.orgIds.push(orgInactive.rows[0].id);
 
@@ -97,58 +97,67 @@ async function createTempFixtures(pool) {
   const placeEsc = await pool.query(
     `INSERT INTO "Place" ("orgId", "name", "type", "isActive", "updatedAt")
      VALUES ($1, $2, 'ESCALATOR'::"PlaceType", true, NOW()) RETURNING "id"`,
-    [activeOrgId, `North Escalator ${suffix}`]
+    [activeOrgId, `__test_North Escalator ${suffix}`]
   );
   created.placeIds.push(placeEsc.rows[0].id);
 
   const placeLift = await pool.query(
     `INSERT INTO "Place" ("orgId", "name", "type", "isActive", "updatedAt")
      VALUES ($1, $2, 'LIFT'::"PlaceType", true, NOW()) RETURNING "id"`,
-    [activeOrgId, `West Lift ${suffix}`]
+    [activeOrgId, `__test_West Lift ${suffix}`]
   );
   created.placeIds.push(placeLift.rows[0].id);
 
   const placeInactive = await pool.query(
     `INSERT INTO "Place" ("orgId", "name", "type", "isActive", "updatedAt")
      VALUES ($1, $2, 'ESCALATOR'::"PlaceType", false, NOW()) RETURNING "id"`,
-    [activeOrgId, `Closed Escalator ${suffix}`]
+    [activeOrgId, `__test_Closed Escalator ${suffix}`]
   );
   created.placeIds.push(placeInactive.rows[0].id);
 
   const placeInInactiveOrg = await pool.query(
     `INSERT INTO "Place" ("orgId", "name", "type", "isActive", "updatedAt")
      VALUES ($1, $2, 'ESCALATOR'::"PlaceType", true, NOW()) RETURNING "id"`,
-    [inactiveOrgId, `Inactive Org Esc ${suffix}`]
+    [inactiveOrgId, `__test_Inactive Org Esc ${suffix}`]
   );
   created.placeIds.push(placeInInactiveOrg.rows[0].id);
 
   const devEsc = await pool.query(
     `INSERT INTO "Device" ("serialNo", "name", "status", "updatedAt")
-     VALUES ($1, 'Esc Cam', 'ASSIGNED'::"DeviceStatus", NOW()) RETURNING "id", "serialNo"`,
-    [`CAM-ESC-${suffix}`]
+     VALUES ($1, '__test_Esc Cam', 'ASSIGNED'::"DeviceStatus", NOW()) RETURNING "id", "serialNo"`,
+    [`__test_CAM-ESC-${suffix}`]
   );
   created.deviceIds.push(devEsc.rows[0].id);
 
   const devInStock = await pool.query(
     `INSERT INTO "Device" ("serialNo", "name", "status", "updatedAt")
-     VALUES ($1, 'Stock Cam', 'IN_STOCK'::"DeviceStatus", NOW()) RETURNING "id", "serialNo"`,
-    [`CAM-STOCK-${suffix}`]
+     VALUES ($1, '__test_Stock Cam', 'IN_STOCK'::"DeviceStatus", NOW()) RETURNING "id", "serialNo"`,
+    [`__test_CAM-STOCK-${suffix}`]
   );
   created.deviceIds.push(devInStock.rows[0].id);
 
   const devInactivePlace = await pool.query(
     `INSERT INTO "Device" ("serialNo", "name", "status", "updatedAt")
-     VALUES ($1, 'Closed Place Cam', 'ASSIGNED'::"DeviceStatus", NOW()) RETURNING "id", "serialNo"`,
-    [`CAM-CLOSED-${suffix}`]
+     VALUES ($1, '__test_Closed Place Cam', 'ASSIGNED'::"DeviceStatus", NOW()) RETURNING "id", "serialNo"`,
+    [`__test_CAM-CLOSED-${suffix}`]
   );
   created.deviceIds.push(devInactivePlace.rows[0].id);
 
   const devInactiveOrg = await pool.query(
     `INSERT INTO "Device" ("serialNo", "name", "status", "updatedAt")
-     VALUES ($1, 'Inactive Org Cam', 'ASSIGNED'::"DeviceStatus", NOW()) RETURNING "id", "serialNo"`,
-    [`CAM-INACTORG-${suffix}`]
+     VALUES ($1, '__test_Inactive Org Cam', 'ASSIGNED'::"DeviceStatus", NOW()) RETURNING "id", "serialNo"`,
+    [`__test_CAM-INACTORG-${suffix}`]
   );
   created.deviceIds.push(devInactiveOrg.rows[0].id);
+
+  const testSuperAdmin = await pool.query(
+    `INSERT INTO "User" (
+       "name", "username", "password", "role", "orgId", "accessType", "isActive", "updatedAt"
+     ) VALUES ($1, $2, 'TestPass123', 'SUPER_ADMIN'::"Role", NULL, 'ALL'::"AccessType", true, NOW())
+     RETURNING "id"`,
+    [`__test_SuperAdmin ${suffix}`, `__test_sa_${suffix}`]
+  );
+  created.userIds.push(testSuperAdmin.rows[0].id);
 
   const assignEsc = await pool.query(
     `INSERT INTO "DeviceAssignment" ("deviceId", "placeId", "orgId") VALUES ($1, $2, $3) RETURNING "id"`,
@@ -181,6 +190,7 @@ async function createTempFixtures(pool) {
     devInStock: devInStock.rows[0],
     devInactivePlace: devInactivePlace.rows[0],
     devInactiveOrg: devInactiveOrg.rows[0],
+    testSuperAdminId: testSuperAdmin.rows[0].id,
   };
 }
 
@@ -217,69 +227,159 @@ async function testParsersAndMediaPaths() {
   assert.equal(parseDeviceTime('2026-12-15T10:30:00+05:30', fallback).toISOString(), '2026-12-15T05:00:00.000Z');
   assert.equal(parseDeviceTime('not-a-date', fallback).toISOString(), fallback.toISOString());
 
+  const base = {
+    device_id: 'RTGAIESC001',
+    event_id: 'evt-shape-1',
+    scenario: 2,
+    timestamp: '2026-12-15T10:15:00Z',
+    upload_status: 'success',
+  };
+
+  // Shape a: absolute upload_path under MEDIA_BASE_PATH/<deviceId>/
+  const shapeA = parseEscalatorEventMessage(
+    {
+      payload: JSON.stringify({
+        ...base,
+        image_details: {
+          upload_status: 'success',
+          upload_path: '/ftp/RTGAIESC/RTGAIESC001/Images/RTGAIESC001_20261221_101500.jpg',
+        },
+        video_details: {
+          upload_status: 'success',
+          upload_path: '/ftp/RTGAIESC/RTGAIESC001/Videos/RTGAIESC001_20261221_101500.mp4',
+        },
+      }),
+    },
+    'RTGAIESC001/events',
+    fallback
+  );
+  assert.equal(shapeA.imagePath, 'Images/RTGAIESC001_20261221_101500.jpg');
+  assert.equal(shapeA.videoPath, 'Videos/RTGAIESC001_20261221_101500.mp4');
+
+  // Shape b: absolute upload_directory + filename, no upload_path
+  const shapeB = parseEscalatorEventMessage(
+    {
+      payload: JSON.stringify({
+        ...base,
+        image_details: {
+          upload_status: 'success',
+          upload_directory: '/ftp/RTGAIESC/RTGAIESC001/Images',
+          filename: 'RTGAIESC001_20261221_101500.jpg',
+        },
+        video_details: {
+          upload_status: 'success',
+          upload_directory: '/ftp/RTGAIESC/RTGAIESC001/Videos/',
+          filename: 'RTGAIESC001_20261221_101500.mp4',
+        },
+      }),
+    },
+    'RTGAIESC001/events',
+    fallback
+  );
+  assert.equal(shapeB.imagePath, 'Images/RTGAIESC001_20261221_101500.jpg');
+  assert.equal(shapeB.videoPath, 'Videos/RTGAIESC001_20261221_101500.mp4');
+
+  // Shape c: relative upload_path
   assert.equal(
     resolveMediaPath({
       image_details: {
         upload_status: 'success',
-        upload_path: 'events/cam1/img1.jpg',
-        upload_directory: 'events/cam1',
-        filename: 'img1.jpg',
+        upload_path: 'Images/RTGAIESC001_20261221_101500.jpg',
       },
-    }, 'image'),
-    'events/cam1/img1.jpg'
+    }, 'image', '', { deviceId: 'RTGAIESC001', eventId: 'evt-c' }),
+    'Images/RTGAIESC001_20261221_101500.jpg'
   );
 
+  // Shape d: filename-only and top-level image/video
   assert.equal(
     resolveMediaPath({
       image_details: {
         upload_status: 'success',
-        upload_directory: 'events/cam1/',
-        filename: 'fallback.jpg',
+        filename: 'RTGAIESC001_20261221_101500.jpg',
       },
-    }, 'image'),
-    'events/cam1/fallback.jpg'
+    }, 'image', '', { deviceId: 'RTGAIESC001', eventId: 'evt-d1' }),
+    'RTGAIESC001_20261221_101500.jpg'
+  );
+  assert.equal(
+    resolveMediaPath({
+      upload_status: 'success',
+      image: 'RTGAIESC001_20261221_101500.jpg',
+      video: '/ftp/RTGAIESC/RTGAIESC001/Videos/Clip_MixCase.MP4',
+    }, 'video', '', { deviceId: 'RTGAIESC001', eventId: 'evt-d2' }),
+    'Videos/Clip_MixCase.MP4'
   );
 
+  // Shape e and e-case-mismatch: deviceId prefix case-insensitive, real filename casing preserved
+  assert.equal(
+    resolveMediaPath({
+      image_details: {
+        upload_status: 'success',
+        upload_path: 'RTGAIESC001/Images/Real_Case_File.JPG',
+      },
+    }, 'image', '', { deviceId: 'RTGAIESC001', eventId: 'evt-e1' }),
+    'RTGAIESC001/Images/Real_Case_File.JPG'
+  );
+  assert.equal(
+    resolveMediaPath({
+      image_details: {
+        upload_status: 'success',
+        upload_path: '/ftp/RTGAIESC/rtgaiesc001/Images/Real_Case_File.JPG',
+      },
+    }, 'image', '', { deviceId: 'RTGAIESC001', eventId: 'evt-e2' }),
+    'Images/Real_Case_File.JPG'
+  );
+
+  // Shape f: upload_status not success or missing
   assert.equal(
     resolveMediaPath({
       image_details: {
         upload_status: 'failed',
-        upload_path: 'events/cam1/img1.jpg',
+        upload_path: 'Images/img1.jpg',
       },
-    }, 'image'),
+    }, 'image', '', { deviceId: 'RTGAIESC001', eventId: 'evt-f1' }),
     null
   );
-
   assert.equal(
     resolveMediaPath({
-      upload_status: 'success',
-      image: 'top/level/pic.jpg',
-    }, 'image'),
-    'top/level/pic.jpg'
+      image_details: {
+        upload_path: 'Images/img1.jpg',
+      },
+    }, 'image', '', { deviceId: 'RTGAIESC001', eventId: 'evt-f2' }),
+    null
   );
-
   assert.equal(
     resolveMediaPath({
       upload_status: 'failed',
-      image: 'top/level/pic.jpg',
-    }, 'image'),
+      image: 'Images/pic.jpg',
+    }, 'image', '', { deviceId: 'RTGAIESC001', eventId: 'evt-f3' }),
     null
   );
 
-  for (const unsafe of [
-    '/abs/path/img.jpg',
-    'events\\win\\img.jpg',
-    'events/../secret.jpg',
-    'C:events/img.jpg',
-    'D:/events/img.jpg',
-  ]) {
-    assert.equal(
-      resolveMediaPath({
-        image_details: { upload_status: 'success', upload_path: unsafe },
-      }, 'image'),
-      null
-    );
-  }
+  // Out-of-scope absolute paths, traversal, backslashes, null bytes, drive letters
+  const { logs: rejectLogs } = await captureLogs(() => {
+    for (const unsafe of [
+      '/etc/passwd',
+      '/ftp/OTHER/RTGAIESC001/Images/x.jpg',
+      '/ftp/RTGAIESC/RTGAIESC0012/Images/x.jpg',
+      '/ftp/RTGAIESC/RTGAIESC001/Images/../secret.jpg',
+      'events\\win\\img.jpg',
+      'events/../secret.jpg',
+      'Images/bad\0name.jpg',
+      'C:events/img.jpg',
+      'D:/events/img.jpg',
+      '/ftp/RTGAIESC/RTGAIESC001/',
+    ]) {
+      assert.equal(
+        resolveMediaPath({
+          image_details: { upload_status: 'success', upload_path: unsafe },
+        }, 'image', '', { deviceId: 'RTGAIESC001', eventId: 'evt-reject-1' }),
+        null,
+        `Expected null for ${JSON.stringify(unsafe)}`
+      );
+    }
+  });
+  assert.ok(rejectLogs.some((l) => l.includes('MEDIA_PATH_REJECTED') && l.includes('evt-reject-1') && l.includes('RTGAIESC001')));
+  assert.equal(rejectLogs.some((l) => l.includes('/etc/passwd') || l.includes('secret.jpg')), false);
 
   assert.equal(parseEscalatorEventMessage({ payload: 'not json{' }, 'cam/events'), null);
   assert.equal(
@@ -372,11 +472,11 @@ async function testEventsAndMaintenance(pool, fx) {
           timestamp: '2026-12-15T10:15:00',
           image_details: {
             upload_status: sc.scenario === 2 ? 'failed' : 'success',
-            upload_path: `events/${serial}/${sc.eventId}.jpg`,
+            upload_path: `/ftp/RTGAIESC/${serial}/Images/${sc.eventId}.jpg`,
           },
           video_details: {
             upload_status: 'success',
-            upload_directory: `events/${serial}`,
+            upload_directory: `/ftp/RTGAIESC/${serial}/Videos`,
             filename: `${sc.eventId}.mp4`,
           },
         }),
@@ -396,8 +496,9 @@ async function testEventsAndMaintenance(pool, fx) {
     assert.equal(savedAlerts.rows[i].severity, scenarios[i].expectedSev);
     assert.equal(savedAlerts.rows[i].occurredAt.toISOString(), '2026-12-15T10:15:00.000Z');
   }
+  assert.equal(savedAlerts.rows[0].imagePath, `Images/s1-${fx.suffix}.jpg`);
   assert.equal(savedAlerts.rows[1].imagePath, null); // upload_status failed -> null
-  assert.equal(savedAlerts.rows[0].videoPath, `events/${serial}/s1-${fx.suffix}.mp4`);
+  assert.equal(savedAlerts.rows[0].videoPath, `Videos/s1-${fx.suffix}.mp4`);
 
   // Place should now have underMaintenance = true, status still UNKNOWN
   const placeAfterS5 = await pool.query(
@@ -427,7 +528,40 @@ async function testEventsAndMaintenance(pool, fx) {
   assert.equal(notifiedIds[notifiedIds.length - 1], savedAlerts.rows[1].id);
 
   // Duplicate event_id where notifiedAt IS SET -> does NOT publish notification
+  // AND redelivery with valid media fills ONLY NULL imagePath without changing notifiedAt or videoPath
   await pool.query(`UPDATE "Alert" SET "notifiedAt" = NOW() WHERE "id" = $1`, [savedAlerts.rows[1].id]);
+  const beforeNotifiedRes = await pool.query(`SELECT "notifiedAt", "videoPath" FROM "Alert" WHERE "id" = $1`, [savedAlerts.rows[1].id]);
+  const notifiedBefore = beforeNotifiedRes.rows[0].notifiedAt.toISOString();
+  const videoBefore = beforeNotifiedRes.rows[0].videoPath;
+
+  await handleEventMessage(
+    {
+      topic: `${serial}/events`,
+      receivedAt: new Date().toISOString(),
+      payload: JSON.stringify({
+        device_id: serial,
+        event_id: `s2-${fx.suffix}`,
+        scenario: 2,
+        timestamp: '2026-12-15T10:15:00Z',
+        image_details: {
+          upload_status: 'success',
+          upload_path: `/ftp/RTGAIESC/${serial}/Images/s2-filled-${fx.suffix}.jpg`,
+        },
+        video_details: {
+          upload_status: 'success',
+          upload_path: `Videos/should-not-overwrite-${fx.suffix}.mp4`,
+        },
+      }),
+    },
+    { pool, publishNotification }
+  );
+  assert.equal(notifiedIds.length, beforeCount + 1);
+  const afterFillRes = await pool.query(`SELECT "imagePath", "videoPath", "notifiedAt" FROM "Alert" WHERE "id" = $1`, [savedAlerts.rows[1].id]);
+  assert.equal(afterFillRes.rows[0].imagePath, `Images/s2-filled-${fx.suffix}.jpg`);
+  assert.equal(afterFillRes.rows[0].videoPath, videoBefore);
+  assert.equal(afterFillRes.rows[0].notifiedAt.toISOString(), notifiedBefore);
+
+  // Redelivery with null media must NOT overwrite already-stored good paths
   await handleEventMessage(
     {
       topic: `${serial}/events`,
@@ -442,6 +576,9 @@ async function testEventsAndMaintenance(pool, fx) {
     { pool, publishNotification }
   );
   assert.equal(notifiedIds.length, beforeCount + 1);
+  const afterNullRes = await pool.query(`SELECT "imagePath", "videoPath" FROM "Alert" WHERE "id" = $1`, [savedAlerts.rows[1].id]);
+  assert.equal(afterNullRes.rows[0].imagePath, `Images/s2-filled-${fx.suffix}.jpg`);
+  assert.equal(afterNullRes.rows[0].videoPath, videoBefore);
 
   // Events on inactive place and inactive organization must still save alerts
   for (const dev of [fx.devInactivePlace, fx.devInactiveOrg]) {
@@ -467,8 +604,7 @@ async function testEventsAndMaintenance(pool, fx) {
 }
 
 async function testCommandsAndSweepers(pool, fx) {
-  const adminRes = await pool.query(`SELECT "id" FROM "User" WHERE "role" = 'SUPER_ADMIN' ORDER BY "id" ASC LIMIT 1`);
-  const requesterId = adminRes.rows[0].id;
+  const requesterId = fx.testSuperAdminId;
 
   const reqStatus = `req-stat-${fx.suffix}`;
   const reqUrl = `req-url-${fx.suffix}`;

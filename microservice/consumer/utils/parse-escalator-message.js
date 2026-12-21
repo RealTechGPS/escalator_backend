@@ -86,56 +86,187 @@ function parseDeviceTime(rawTimestamp, fallbackDate = new Date(), logContext = '
   return parsed;
 }
 
-function sanitizeRelativeMediaPath(rawPath, fieldName, logContext = '') {
+const DEFAULT_MEDIA_BASE_PATH = '/ftp/RTGAIESC';
+
+function normalizeBasePath(basePath) {
+  const raw = typeof basePath === 'string' && basePath.trim()
+    ? basePath.trim()
+    : (typeof process.env.MEDIA_BASE_PATH === 'string' && process.env.MEDIA_BASE_PATH.trim()
+      ? process.env.MEDIA_BASE_PATH.trim()
+      : DEFAULT_MEDIA_BASE_PATH);
+  return raw.replace(/\/+$/, '');
+}
+
+function logMediaPathRejected(reasonCode, deviceId, eventId, fieldName) {
+  console.warn(
+    `[Consumer] ${reasonCode} (deviceId="${deviceId || 'unknown'}", eventId="${eventId || 'unknown'}", field="${fieldName}")`
+  );
+}
+
+function sanitizeRelativeMediaPath(rawPath, fieldName, logContext = '', meta = {}) {
   if (typeof rawPath !== 'string') return null;
   const trimmed = rawPath.trim();
   if (!trimmed) return null;
 
   if (
     trimmed.startsWith('/') ||
+    trimmed.includes('\0') ||
     trimmed.includes('\\') ||
-    trimmed.includes('..') ||
+    trimmed.split('/').some((seg) => seg === '..') ||
     /^[A-Za-z]:/.test(trimmed)
   ) {
-    console.warn(`[Consumer] Rejected unsafe ${fieldName} path${logContext}`);
+    if (meta && (meta.deviceId || meta.eventId)) {
+      logMediaPathRejected('MEDIA_PATH_REJECTED', meta.deviceId, meta.eventId, fieldName);
+    } else {
+      console.warn(`[Consumer] MEDIA_PATH_REJECTED (field="${fieldName}")${logContext}`);
+    }
     return null;
   }
 
   return trimmed;
 }
 
-function resolveMediaPath(payload, kind, logContext = '') {
+/**
+ * Normalize a device-supplied media path into a safe relative path.
+ * Accepts absolute paths ONLY when they start with `<basePath>/<deviceId>/`
+ * (comparing deviceId case-insensitively while preserving the real suffix casing).
+ * Returns `{ path: string | null, reason: string | null }`.
+ */
+function normalizeMediaPathWithReason(rawPath, options = {}) {
+  const {
+    basePath,
+    deviceId = '',
+    eventId = '',
+    fieldName = 'media',
+    logContext = '',
+    silent = false,
+  } = options;
+
+  if (typeof rawPath !== 'string') return { path: null, reason: 'MISSING_PATH' };
+  const trimmed = rawPath.trim();
+  if (!trimmed) return { path: null, reason: 'EMPTY_PATH' };
+
+  if (
+    trimmed.includes('\0') ||
+    trimmed.includes('\\') ||
+    /^[A-Za-z]:/.test(trimmed) ||
+    trimmed.split('/').some((seg) => seg === '..')
+  ) {
+    if (!silent) logMediaPathRejected('MEDIA_PATH_REJECTED', deviceId, eventId, fieldName);
+    return { path: null, reason: 'UNSAFE_PATH' };
+  }
+
+  let candidate = trimmed;
+
+  if (candidate.startsWith('/')) {
+    const cleanBase = normalizeBasePath(basePath);
+    const cleanDeviceId = typeof deviceId === 'string' ? deviceId.trim() : '';
+    if (!cleanBase.startsWith('/') || !cleanDeviceId || cleanDeviceId.includes('/')) {
+      if (!silent) logMediaPathRejected('MEDIA_PATH_REJECTED', deviceId, eventId, fieldName);
+      return { path: null, reason: 'ABSOLUTE_OUTSIDE_BASE' };
+    }
+
+    const expectedPrefix = `${cleanBase}/${cleanDeviceId}/`;
+    if (!candidate.toLowerCase().startsWith(expectedPrefix.toLowerCase())) {
+      if (!silent) logMediaPathRejected('MEDIA_PATH_REJECTED', deviceId, eventId, fieldName);
+      return { path: null, reason: 'ABSOLUTE_OUTSIDE_BASE' };
+    }
+
+    // Strip prefix using exact length so original file/folder casing is preserved verbatim.
+    candidate = candidate.slice(expectedPrefix.length);
+  }
+
+  if (
+    !candidate ||
+    candidate === '.' ||
+    candidate.startsWith('/') ||
+    candidate.includes('\0') ||
+    candidate.includes('\\') ||
+    candidate.split('/').some((seg) => seg === '..')
+  ) {
+    if (!silent) logMediaPathRejected('MEDIA_PATH_REJECTED', deviceId, eventId, fieldName);
+    return { path: null, reason: 'EMPTY_AFTER_NORMALIZE' };
+  }
+
+  return { path: candidate, reason: null };
+}
+
+function normalizeMediaPath(rawPath, options = {}) {
+  return normalizeMediaPathWithReason(rawPath, options).path;
+}
+
+function resolveMediaPathWithReason(payload, kind, logContext = '', options = {}) {
   const details = payload[`${kind}_details`];
+  const deviceId = options.deviceId || (typeof payload.device_id === 'string' ? payload.device_id.trim() : '');
+  const eventId = options.eventId || (typeof payload.event_id === 'string' ? payload.event_id.trim() : '');
+  const basePath = options.basePath;
+  const silent = Boolean(options.silent);
 
   if (details !== undefined && details !== null) {
     if (typeof details !== 'object' || Array.isArray(details)) {
-      return null;
+      return { path: null, reason: 'INVALID_DETAILS' };
     }
     if (details.upload_status !== 'success') {
-      return null;
+      return { path: null, reason: 'UPLOAD_STATUS_NOT_SUCCESS' };
     }
 
     if (typeof details.upload_path === 'string' && details.upload_path.trim()) {
-      return sanitizeRelativeMediaPath(details.upload_path, `${kind}_details.upload_path`, logContext);
+      return normalizeMediaPathWithReason(details.upload_path, {
+        basePath,
+        deviceId,
+        eventId,
+        fieldName: `${kind}_details.upload_path`,
+        logContext,
+        silent,
+      });
     }
 
     const dir = typeof details.upload_directory === 'string' ? details.upload_directory.trim() : '';
     const file = typeof details.filename === 'string' ? details.filename.trim() : '';
-    if (!file) return null;
+    if (!file) return { path: null, reason: 'MISSING_FILENAME' };
 
     if (!dir) {
-      return sanitizeRelativeMediaPath(file, `${kind}_details.filename`, logContext);
+      return normalizeMediaPathWithReason(file, {
+        basePath,
+        deviceId,
+        eventId,
+        fieldName: `${kind}_details.filename`,
+        logContext,
+        silent,
+      });
     }
 
     const combined = `${dir.replace(/\/+$/, '')}/${file.replace(/^\/+/, '')}`;
-    return sanitizeRelativeMediaPath(combined, `${kind}_details`, logContext);
+    return normalizeMediaPathWithReason(combined, {
+      basePath,
+      deviceId,
+      eventId,
+      fieldName: `${kind}_details`,
+      logContext,
+      silent,
+    });
   }
 
   if (payload.upload_status === 'success' && typeof payload[kind] === 'string' && payload[kind].trim()) {
-    return sanitizeRelativeMediaPath(payload[kind], kind, logContext);
+    return normalizeMediaPathWithReason(payload[kind], {
+      basePath,
+      deviceId,
+      eventId,
+      fieldName: kind,
+      logContext,
+      silent,
+    });
   }
 
-  return null;
+  if (typeof payload[kind] === 'string' && payload[kind].trim() && payload.upload_status !== 'success') {
+    return { path: null, reason: 'UPLOAD_STATUS_NOT_SUCCESS' };
+  }
+
+  return { path: null, reason: 'MISSING_MEDIA' };
+}
+
+function resolveMediaPath(payload, kind, logContext = '', options = {}) {
+  return resolveMediaPathWithReason(payload, kind, logContext, options).path;
 }
 
 function parseTopicDeviceId(topic, expectedSuffix) {
@@ -160,7 +291,7 @@ function safeParseJson(rawString) {
   }
 }
 
-function parseEscalatorEventMessage(envelope, topic, receivedAt) {
+function parseEscalatorEventMessage(envelope, topic, receivedAt, options = {}) {
   const rawString = typeof envelope?.payload === 'string' ? envelope.payload : null;
   const data = safeParseJson(rawString);
   if (!data) {
@@ -202,8 +333,16 @@ function parseEscalatorEventMessage(envelope, topic, receivedAt) {
     description: typeof data.scenario_description === 'string' && data.scenario_description.trim()
       ? data.scenario_description.trim()
       : null,
-    imagePath: resolveMediaPath(data, 'image', logContext),
-    videoPath: resolveMediaPath(data, 'video', logContext),
+    imagePath: resolveMediaPath(data, 'image', logContext, {
+      basePath: options.mediaBasePath,
+      deviceId,
+      eventId,
+    }),
+    videoPath: resolveMediaPath(data, 'video', logContext, {
+      basePath: options.mediaBasePath,
+      deviceId,
+      eventId,
+    }),
     occurredAt,
     rawPayload: data,
   };
@@ -263,7 +402,10 @@ module.exports = {
   isConnectionError,
   parseDeviceTime,
   sanitizeRelativeMediaPath,
+  normalizeMediaPath,
+  normalizeMediaPathWithReason,
   resolveMediaPath,
+  resolveMediaPathWithReason,
   parseTopicDeviceId,
   parseEscalatorEventMessage,
   parseEscalatorResponseMessage,

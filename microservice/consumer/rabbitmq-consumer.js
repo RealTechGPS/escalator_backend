@@ -187,6 +187,7 @@ function createConsumer(customConfig, customDeps = {}) {
             handleEventMessage(envelope, {
               pool,
               publishNotification,
+              mediaBasePath: config.mediaBasePath,
               debugLog: config.debugLog,
             })
           ).finally(() => inFlight.delete(work));

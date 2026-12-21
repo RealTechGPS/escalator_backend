@@ -56,6 +56,14 @@ const ALERT_SQL = {
     ON CONFLICT ("deviceId", "eventId") DO NOTHING
     RETURNING "id"
   `,
+  fillMissingMedia: `
+    UPDATE "Alert"
+    SET "imagePath" = COALESCE("imagePath", $3),
+        "videoPath" = COALESCE("videoPath", $4)
+    WHERE "deviceId" = $1
+      AND "eventId" = $2
+      AND ("imagePath" IS NULL OR "videoPath" IS NULL)
+  `,
   findExistingNotifyState: `
     SELECT "id", "notifiedAt"
     FROM "Alert"
@@ -84,9 +92,9 @@ function mapScenario(scenario, underMaintenance) {
   }
 }
 
-async function handleEventMessage(envelope, { pool, publishNotification, debugLog = false }) {
+async function handleEventMessage(envelope, { pool, publishNotification, mediaBasePath, debugLog = false }) {
   const topic = envelope?.topic || '';
-  const parsed = parseEscalatorEventMessage(envelope, topic, envelope?.receivedAt);
+  const parsed = parseEscalatorEventMessage(envelope, topic, envelope?.receivedAt, { mediaBasePath });
   if (!parsed) {
     return true;
   }
@@ -163,6 +171,14 @@ async function handleEventMessage(envelope, { pool, publishNotification, debugLo
       alertIdToNotify = insertRes.rows[0].id;
     } else {
       wasDuplicate = true;
+      if (parsed.imagePath !== null || parsed.videoPath !== null) {
+        await client.query(ALERT_SQL.fillMissingMedia, [
+          device.id,
+          parsed.eventId,
+          parsed.imagePath,
+          parsed.videoPath,
+        ]);
+      }
       const existingRes = await client.query(ALERT_SQL.findExistingNotifyState, [device.id, parsed.eventId]);
       const existing = existingRes.rows[0];
       if (existing && existing.notifiedAt === null) {

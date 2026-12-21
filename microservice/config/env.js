@@ -88,10 +88,12 @@ function loadProducerConfig() {
 }
 
 function loadConsumerConfig() {
+  const mediaBasePath = optionalString('MEDIA_BASE_PATH', '/ftp/RTGAIESC').trim().replace(/\/+$/, '') || '/ftp/RTGAIESC';
   return {
     databaseUrl: requiredString('DATABASE_URL'),
     rabbitmq: getCommonRabbitConfig(),
     maintenanceAutoClearHours: parsePositiveNumber('MAINTENANCE_AUTO_CLEAR_HOURS', 4),
+    mediaBasePath,
     debugLog: process.env.DEBUG_LOG === 'true',
   };
 }
