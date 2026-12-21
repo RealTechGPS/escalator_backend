@@ -956,3 +956,44 @@ Outbound commands (`DEVICE_STATUS`, `CAMERA_TEMP_URL`) queued via RabbitMQ (`esc
 ## Changelog
 
 - **2026-12-21:** Alert media ingestion now accepts absolute device media paths strictly under `<MEDIA_BASE_PATH>/<deviceId>/` (case-insensitive `deviceId` match, preserving file name casing) and stores them as relative paths (e.g. `Images/<file>`, `Videos/<file>`). The backend SFTP resolver strips a leading `<serialNo>/` segment case-insensitively while keeping the final containment check strict and case-sensitive on `Device.serialNo`.
+- **2026-12-21:** Added read-only SFTP Media Gallery endpoints (`GET /api/media/devices`, `GET /api/media/devices/:deviceId/files`, `GET /api/media/devices/:deviceId/files/:kind/:name`) with pooled SSH2/SFTP connections (`SFTP_QUEUE_WAIT_MS`, default `10000`), 30 s metadata-only listing cache, assignment cutoff for `ADMIN`/`USER`, and `403` download restriction for `USER`.
+- **2026-12-21:** Replaced the Media Gallery per-assignment cutoff with a **handover cutoff** (`getMediaCutoff`): repeated assign/return cycles within the same organization no longer hide earlier files; only when a device moves from another organization is media restricted to `modifiedAt >= start of the current organization's unbroken run`.
+- **2026-12-21:** Added weak `ETag`, `Last-Modified`, `If-None-Match` / `If-Modified-Since` `304 Not Modified`, and `If-Range` handling to gallery file responses (strictly after auth/scope/handover-cutoff checks) and updated gallery `Cache-Control` to `private, max-age=86400`. Alert media headers are unchanged.
+- **2026-12-21:** Added optional `posterName` on `GET /api/media/devices/:deviceId/files?kind=video`, paired from the cached image listing (stem match first, nearest-in-time within 60 s fallback, 1-to-1) after applying role scope and handover cutoff.
+
+---
+
+## 11. Media Gallery (`/api/media`)
+
+Read-only browser for images and videos stored directly in SFTP device folders (`<SFTP_BASE_PATH>/<Device.serialNo>/<SFTP_IMAGE_DIR|SFTP_VIDEO_DIR>/`), with no database media rows involved.
+
+### Role Matrix
+
+| Action | `SUPER_ADMIN` | `ADMIN` | `USER` |
+|---|---|---|---|
+| List devices | All non-`RETIRED` devices with a `serialNo` | `ASSIGNED` devices in `AdminOrg` | `ASSIGNED` devices in own org (`ALL`: all active places; `SELECTED`: `DeviceAccess` or `PlaceAccess`) |
+| List / view files (`inline`) | All files in folder | Only `modifiedAt >= currentAssignment.assignedAt` | Only `modifiedAt >= currentAssignment.assignedAt` |
+| Download (`?download=1`) | Allowed (`Content-Disposition: attachment`) | Allowed (`Content-Disposition: attachment`) | Denied (`403`) |
+
+- **Handover cutoff rule:** For `ADMIN` and `USER`, `getMediaCutoff(deviceId, currentOrgId)` finds the most recent assignment of the device whose `orgId` differs from the current open assignment (`returnedAt IS NULL`). If none exists (the device has only ever belonged to `currentOrgId`), there is **no cutoff** and all files in the folder are visible. If one exists, the cutoff is the earliest `assignedAt` of the current organization's unbroken run after that other-org assignment began, and only files with `modifiedAt >= cutoff` (inclusive) are listed or streamed (`404` on direct stream of an older file). Repeated assign/return cycles inside the same organization do not move the cutoff. Example: `A` only → no cutoff; `A → B` → `B`'s cutoff is `B`'s first assignment start (`A` gets `404`); `A → B → A` → cutoff is the start of `A`'s second run. `SUPER_ADMIN` always sees all files. Devices without a current open assignment return `404` for `ADMIN` and `USER`.
+- **Accepted download limitation:** Blocking `?download=1` for `USER` stops the server-initiated download action only; a `USER` can still save an image that the browser displays inline.
+- **Listing cache & safety:** Directory metadata is cached in memory per `serialNo:kind` (TTL 30 s, max 100 entries, capped at 50,000 files with `truncated: true`). Role scope and `assignedAt` cutoff filters run **after** reading the cache on every request. Remote paths are never returned or logged.
+- **Optional SFTP env var (names only):** `SFTP_QUEUE_WAIT_MS` (default `10000`, FIFO wait before returning `503` when the pooled SFTP slots are full).
+
+### `GET /api/media/devices`
+- **Allowed Roles:** `SUPER_ADMIN`, `ADMIN`, `USER`
+- **Query Params:** `search` (optional, case-insensitive on `serialNo`, `name`, or active `place.name`), `page` (default `1`), `limit` (default `20`, max `100`).
+- **Success (`200`):** `{ success: true, data: { items: [{ id, serialNo, name, status, place, org }], pagination } }`.
+- **Errors:** `400`, `401`, `403`.
+
+### `GET /api/media/devices/:deviceId/files`
+- **Allowed Roles:** `SUPER_ADMIN`, `ADMIN`, `USER`
+- **Query Params:** `kind` (`image` | `video`, required), `from`, `to` (optional ISO date/datetime filtering `modifiedAt`), `page` (default `1`), `limit` (default `24`, max `100`).
+- **Success (`200`):** `{ success: true, data: { items: [{ name, kind, size, modifiedAt, contentType, posterName? }], pagination, truncated } }` (newest first by `modifiedAt`). For `kind=video`, `posterName` is the paired image filename (stem match first, nearest-in-time within 60 s fallback, each image used at most once, computed after applying scope and handover cutoff to both listings) or `null`. Missing SFTP folder returns empty `items` (`200`).
+- **Errors:** `400` (invalid ID, `kind`, `from`/`to`, `from > to`, `page`, `limit`), `401`, `403`, `404` (device missing/out-of-scope/unassigned), `502` (SFTP error), `503` (SFTP not configured or pool queue wait timed out).
+
+### `GET /api/media/devices/:deviceId/files/:kind/:name`
+- **Allowed Roles:** `SUPER_ADMIN`, `ADMIN`, `USER` (`USER` receives `403` when `?download=1`).
+- **Validation:** `:name` must be a single segment matching `^[A-Za-z0-9._ \-()]+$` with no leading dot, slash, backslash, `..`, null byte, or control characters, and an extension matching `:kind` (`jpg/jpeg/png/webp` or `mp4/webm/mov/mkv`).
+- **Headers:** `Content-Type`, `Accept-Ranges: bytes`, `Cache-Control: private, max-age=86400` (no `immutable`), weak `ETag` (`size + mtime`), `Last-Modified`, `Content-Disposition: inline` (or RFC 5987 `attachment; filename="..."; filename*=UTF-8''...` when `?download=1`). Supports conditional `304 Not Modified` (`If-None-Match` / `If-Modified-Since`, evaluated strictly **after** auth, scope, and handover-cutoff checks so `403`/`404` always wins over `304`), single byte `Range` (`206` / `416`), and `If-Range` (returns full `200` on validator mismatch).
+- **Errors:** `400`, `401`, `403` (`USER` download), `404` (device or file missing / older than `assignedAt`), `416`, `502`, `503`.

@@ -104,6 +104,7 @@ export const env = {
     videoDir: sftpVideoDir,
     timeoutMs: parseOptionalPositiveInt('SFTP_TIMEOUT_MS', 10000),
     maxConnections: parseOptionalPositiveInt('SFTP_MAX_CONNECTIONS', 5),
+    queueWaitMs: parseOptionalPositiveInt('SFTP_QUEUE_WAIT_MS', 10000),
     hostKeySha256: sftpHostKeySha256,
   },
 };
