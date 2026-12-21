@@ -1394,3 +1394,248 @@ export const updateDeviceStatus = async (req, res, next) => {
     return next(err);
   }
 };
+
+const ANALYTICS_RANGES = {
+  '24h': 24 * 60 * 60 * 1000,
+  '7d': 7 * 24 * 60 * 60 * 1000,
+  '30d': 30 * 24 * 60 * 60 * 1000,
+  all: null,
+};
+
+const toFiniteNumber = (value) => {
+  if (typeof value === 'number' && Number.isFinite(value)) return value;
+  if (typeof value === 'string' && value.trim() !== '') {
+    const parsed = Number(value);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return null;
+};
+
+const computeOhlc = (values, fallbackValue) => {
+  if (values.length > 0) {
+    let min = values[0];
+    let max = values[0];
+    for (let i = 1; i < values.length; i += 1) {
+      if (values[i] < min) min = values[i];
+      if (values[i] > max) max = values[i];
+    }
+    return {
+      open: values[0],
+      close: values[values.length - 1],
+      min,
+      max,
+      sampleCount: values.length,
+    };
+  }
+  if (fallbackValue !== null) {
+    return {
+      open: fallbackValue,
+      close: fallbackValue,
+      min: fallbackValue,
+      max: fallbackValue,
+      sampleCount: 1,
+    };
+  }
+  return null;
+};
+
+export const getDeviceHealthAnalytics = async (req, res, next) => {
+  try {
+    const {
+      range: rawRange = '7d',
+      orgId: rawOrgId,
+      placeId: rawPlaceId,
+      search: rawSearch,
+    } = req.query;
+
+    if (typeof rawRange !== 'string' || !(rawRange in ANALYTICS_RANGES)) {
+      return res.status(400).json({
+        success: false,
+        message: 'Invalid range query parameter (must be 24h, 7d, 30d, or all).',
+      });
+    }
+
+    const durationMs = ANALYTICS_RANGES[rawRange];
+    const sinceDate = durationMs === null ? null : new Date(Date.now() - durationMs);
+
+    const clauses = [await getDeviceFilter(req.user)];
+
+    if (rawOrgId !== undefined && rawOrgId !== '' && req.user.role !== 'USER') {
+      const orgId = parsePositiveInt(rawOrgId);
+      if (!orgId) {
+        return res.status(400).json({
+          success: false,
+          message: 'Invalid orgId query parameter.',
+        });
+      }
+      if (req.user.role === 'ADMIN') {
+        const assignedOrgIds = await getAdminAssignedOrgIds(req.user.id);
+        if (!assignedOrgIds.includes(orgId)) {
+          return res.status(404).json({
+            success: false,
+            message: 'Organization not found.',
+          });
+        }
+      }
+      clauses.push({
+        assignments: {
+          some: { returnedAt: null, orgId },
+        },
+      });
+    }
+
+    if (rawPlaceId !== undefined && rawPlaceId !== '') {
+      const placeId = parsePositiveInt(rawPlaceId);
+      if (!placeId) {
+        return res.status(400).json({
+          success: false,
+          message: 'Invalid placeId query parameter.',
+        });
+      }
+      if (req.user.role === 'ADMIN') {
+        const place = await prisma.place.findUnique({
+          where: { id: placeId },
+          select: { orgId: true },
+        });
+        if (!place) {
+          return res.status(404).json({
+            success: false,
+            message: 'Place not found.',
+          });
+        }
+        const assignedOrgIds = await getAdminAssignedOrgIds(req.user.id);
+        if (!assignedOrgIds.includes(place.orgId)) {
+          return res.status(404).json({
+            success: false,
+            message: 'Place not found.',
+          });
+        }
+      }
+      clauses.push({
+        assignments: {
+          some: { returnedAt: null, placeId },
+        },
+      });
+    }
+
+    if (rawSearch !== undefined && rawSearch !== '') {
+      if (typeof rawSearch !== 'string') {
+        return res.status(400).json({
+          success: false,
+          message: 'Invalid search query parameter.',
+        });
+      }
+      const trimmed = rawSearch.trim();
+      if (trimmed) {
+        const escaped = escapeLikePattern(trimmed);
+        clauses.push({
+          OR: [
+            { serialNo: { contains: escaped, mode: 'insensitive' } },
+            { name: { contains: escaped, mode: 'insensitive' } },
+          ],
+        });
+      }
+    }
+
+    const devices = await prisma.device.findMany({
+      where: { AND: clauses },
+      orderBy: [{ name: 'asc' }, { serialNo: 'asc' }, { id: 'asc' }],
+      select: {
+        id: true,
+        serialNo: true,
+        name: true,
+        status: true,
+        lastHealth: true,
+        lastHealthAt: true,
+        assignments: {
+          where: { returnedAt: null },
+          take: 1,
+          orderBy: [{ assignedAt: 'desc' }, { id: 'desc' }],
+          select: {
+            org: { select: { id: true, name: true } },
+            place: { select: { id: true, name: true, type: true } },
+          },
+        },
+      },
+    });
+
+    if (devices.length === 0) {
+      return res.status(200).json({
+        success: true,
+        data: {
+          range: rawRange,
+          since: sinceDate ? sinceDate.toISOString() : null,
+          items: [],
+        },
+      });
+    }
+
+    const deviceIds = devices.map((d) => d.id);
+    const commandWhere = {
+      deviceId: { in: deviceIds },
+      command: 'DEVICE_STATUS',
+      status: 'SUCCESS',
+      ...(sinceDate ? { completedAt: { gte: sinceDate } } : {}),
+    };
+
+    const commands = await prisma.deviceCommand.findMany({
+      where: commandWhere,
+      orderBy: [{ completedAt: 'asc' }, { id: 'asc' }],
+      select: {
+        deviceId: true,
+        result: true,
+      },
+    });
+
+    const buckets = new Map();
+    for (const id of deviceIds) {
+      buckets.set(id, { temp: [], cpu: [], ram: [] });
+    }
+
+    for (const cmd of commands) {
+      const bucket = buckets.get(cmd.deviceId);
+      const result = cmd.result;
+      if (!bucket || !result || typeof result !== 'object' || Array.isArray(result)) continue;
+      const temp = toFiniteNumber(result.cpu_temp_c);
+      const cpu = toFiniteNumber(result.cpu_percent);
+      const ram = toFiniteNumber(result.ram_percent);
+      if (temp !== null) bucket.temp.push(temp);
+      if (cpu !== null) bucket.cpu.push(cpu);
+      if (ram !== null) bucket.ram.push(ram);
+    }
+
+    const items = devices.map((d) => {
+      const bucket = buckets.get(d.id);
+      const last = d.lastHealth && typeof d.lastHealth === 'object' && !Array.isArray(d.lastHealth)
+        ? d.lastHealth
+        : null;
+      const active = d.assignments?.[0] ?? null;
+
+      return {
+        id: d.id,
+        serialNo: d.serialNo,
+        name: d.name,
+        status: d.status,
+        org: active?.org ?? null,
+        place: active?.place ?? null,
+        lastHealthAt: d.lastHealthAt,
+        metrics: {
+          temp: computeOhlc(bucket.temp, toFiniteNumber(last?.cpu_temp_c)),
+          cpu: computeOhlc(bucket.cpu, toFiniteNumber(last?.cpu_percent)),
+          ram: computeOhlc(bucket.ram, toFiniteNumber(last?.ram_percent)),
+        },
+      };
+    });
+
+    return res.status(200).json({
+      success: true,
+      data: {
+        range: rawRange,
+        since: sinceDate ? sinceDate.toISOString() : null,
+        items,
+      },
+    });
+  } catch (err) {
+    return next(err);
+  }
+};

@@ -960,6 +960,7 @@ Outbound commands (`DEVICE_STATUS`, `CAMERA_TEMP_URL`) queued via RabbitMQ (`esc
 - **2026-12-21:** Replaced the Media Gallery per-assignment cutoff with a **handover cutoff** (`getMediaCutoff`): repeated assign/return cycles within the same organization no longer hide earlier files; only when a device moves from another organization is media restricted to `modifiedAt >= start of the current organization's unbroken run`.
 - **2026-12-21:** Added weak `ETag`, `Last-Modified`, `If-None-Match` / `If-Modified-Since` `304 Not Modified`, and `If-Range` handling to gallery file responses (strictly after auth/scope/handover-cutoff checks) and updated gallery `Cache-Control` to `private, max-age=86400`. Alert media headers are unchanged.
 - **2026-12-21:** Added optional `posterName` on `GET /api/media/devices/:deviceId/files?kind=video`, paired from the cached image listing (stem match first, nearest-in-time within 60 s fallback, 1-to-1) after applying role scope and handover cutoff.
+- **2026-12-21:** Added read-only `GET /api/devices/health-analytics` endpoint returning OHLC (`open`, `close`, `min`, `max`, `sampleCount`) stats for `temp`, `cpu`, and `ram` from historical `DEVICE_STATUS` `SUCCESS` commands (with `Device.lastHealth` fallback).
 
 ---
 
@@ -997,3 +998,13 @@ Read-only browser for images and videos stored directly in SFTP device folders (
 - **Validation:** `:name` must be a single segment matching `^[A-Za-z0-9._ \-()]+$` with no leading dot, slash, backslash, `..`, null byte, or control characters, and an extension matching `:kind` (`jpg/jpeg/png/webp` or `mp4/webm/mov/mkv`).
 - **Headers:** `Content-Type`, `Accept-Ranges: bytes`, `Cache-Control: private, max-age=86400` (no `immutable`), weak `ETag` (`size + mtime`), `Last-Modified`, `Content-Disposition: inline` (or RFC 5987 `attachment; filename="..."; filename*=UTF-8''...` when `?download=1`). Supports conditional `304 Not Modified` (`If-None-Match` / `If-Modified-Since`, evaluated strictly **after** auth, scope, and handover-cutoff checks so `403`/`404` always wins over `304`), single byte `Range` (`206` / `416`), and `If-Range` (returns full `200` on validator mismatch).
 - **Errors:** `400`, `401`, `403` (`USER` download), `404` (device or file missing / older than `assignedAt`), `416`, `502`, `503`.
+
+---
+
+## 12. Device Health Analytics
+
+### `GET /api/devices/health-analytics`
+- **Allowed Roles:** `SUPER_ADMIN`, `ADMIN`, `USER` (scoped via `getDeviceFilter`)
+- **Query Params:** `range` (`24h` | `7d` | `30d` | `all`, default `7d`), optional `orgId` (ignored for `USER`; out-of-scope `ADMIN` → `404`), optional `placeId` (out-of-scope `ADMIN` → `404`), optional `search` (`serialNo` / `name`).
+- **Success (`200`):** `{ success: true, data: { range, since, items: [{ id, serialNo, name, status, org, place, lastHealthAt, metrics: { temp, cpu, ram } }] } }` where each metric is `{ open, close, min, max, sampleCount } | null`, computed from ascending `DeviceCommand` rows (`command: "DEVICE_STATUS"`, `status: "SUCCESS"`) with fallback to `Device.lastHealth` when no command rows exist in range.
+- **Errors:** `400` (invalid `range`, `orgId`, `placeId`, `search`), `401`, `403`, `404` (`ADMIN` out-of-scope `orgId` / `placeId`).

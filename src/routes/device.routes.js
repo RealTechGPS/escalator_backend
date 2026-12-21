@@ -3,6 +3,7 @@ import {
   assignDevice,
   createDevice,
   getDeviceById,
+  getDeviceHealthAnalytics,
   listDevices,
   reassignDevice,
   returnDevice,
@@ -22,6 +23,7 @@ const router = Router();
 router.use(requireAuth);
 
 router.get('/', requireRole('SUPER_ADMIN', 'ADMIN', 'USER'), listDevices);
+router.get('/health-analytics', requireRole('SUPER_ADMIN', 'ADMIN', 'USER'), getDeviceHealthAnalytics);
 router.post('/return', requireRole('SUPER_ADMIN'), returnDevices);
 router.post('/', requireRole('SUPER_ADMIN'), createDevice);
 
