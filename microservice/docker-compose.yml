@@ -4,45 +4,87 @@ services:
     ports:
       - "5672:5672"
       - "15672:15672"
+    volumes:
+      - rabbitmq_data:/var/lib/rabbitmq
     healthcheck:
       test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
       interval: 10s
       timeout: 5s
       retries: 10
+    networks:
+      - microservice_net
     restart: unless-stopped
 
   producer:
-    build: .
+    build:
+      context: .
+      dockerfile: Dockerfile
     command: npm run start:producer
-    env_file: .env
+    env_file:
+      - .env
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     depends_on:
       rabbitmq:
         condition: service_healthy
+    networks:
+      - microservice_net
     restart: unless-stopped
 
   consumer:
-    build: .
+    build:
+      context: .
+      dockerfile: Dockerfile
     command: npm run start:consumer
-    env_file: .env
+    env_file:
+      - .env
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     depends_on:
       rabbitmq:
         condition: service_healthy
+    networks:
+      - microservice_net
     restart: unless-stopped
 
   notifier:
-    build: .
+    build:
+      context: .
+      dockerfile: Dockerfile
     command: npm run start:notifier
-    env_file: .env
+    env_file:
+      - .env
+    # Uncomment and point to your Firebase service account JSON on the host:
+    # volumes:
+    #   - ./notification/config/firebase/escalator-notification.json:/usr/src/app/notification/config/firebase/escalator-notification.json:ro
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     depends_on:
       rabbitmq:
         condition: service_healthy
+    networks:
+      - microservice_net
     restart: unless-stopped
 
   command-publisher:
-    build: .
+    build:
+      context: .
+      dockerfile: Dockerfile
     command: npm run start:command-publisher
-    env_file: .env
+    env_file:
+      - .env
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     depends_on:
       rabbitmq:
         condition: service_healthy
+    networks:
+      - microservice_net
     restart: unless-stopped
+
+volumes:
+  rabbitmq_data:
+
+networks:
+  microservice_net:
+    driver: bridge
