@@ -7,8 +7,6 @@ const { assertNotifyTopology } = require('../config/rabbitmqTopology');
 const { NOTIFIER_REQUIRED_SCHEMA, verifySchemaColumns } = require('../config/schemaCheck');
 const { isConnectionError } = require('../consumer/utils/parse-escalator-message');
 const { initFirebase, isFirebaseEnabled, sendFCMMultipleUser } = require('./config/firebase/fcmTokenNotify');
-const { createEmailNotifier } = require('./utils/emailNotifier');
-const { getAlertEmailTemplate } = require('./utils/emailTemplate');
 const { createSmsNotifier } = require('./utils/smsNotifier');
 
 const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
@@ -60,9 +58,7 @@ const RECIPIENT_SQL = {
     SELECT
       u."id",
       u."name",
-      COALESCE(u."emails", ARRAY[]::text[]) AS "emails",
       u."mobile",
-      u."emailNotificationEnabled",
       u."smsNotificationEnabled"
     FROM "User" u
     WHERE u."isActive" = true
@@ -149,7 +145,6 @@ function createNotifier(customConfig, customDeps = {}) {
     connectionTimeoutMillis: 5000,
   });
 
-  const emailNotifier = customDeps.emailNotifier || createEmailNotifier(config.smtp);
   const smsNotifier = customDeps.smsNotifier || createSmsNotifier(config.sms);
   const fcmSender = customDeps.sendFCMMultipleUser || sendFCMMultipleUser;
   const isFcmEnabledFn = customDeps.isFcmEnabled || isFirebaseEnabled;
@@ -253,42 +248,6 @@ function createNotifier(customConfig, customDeps = {}) {
           } catch (delErr) {
             console.error(`[PushService] Failed deleting invalid FCM tokens: ${delErr.message}`);
           }
-        }
-      }
-    }
-
-    // Email (Nodemailer)
-    if (emailNotifier.isEnabled()) {
-      const emailAddresses = [];
-      for (const user of recipients) {
-        if (user.emailNotificationEnabled && Array.isArray(user.emails)) {
-          for (const addr of user.emails) {
-            if (typeof addr === 'string' && addr.trim()) {
-              emailAddresses.push(addr.trim());
-            }
-          }
-        }
-      }
-      const uniqueEmails = [...new Set(emailAddresses)];
-      if (uniqueEmails.length > 0) {
-        try {
-          const html = getAlertEmailTemplate({
-            title: alertTitle,
-            severity: alert.severity,
-            type: alert.type,
-            placeName: alert.placeName,
-            orgName: alert.orgName,
-            deviceName: deviceLabel,
-            formattedTime,
-            description: alert.description,
-          });
-          await emailNotifier.sendEmailNotification({
-            subject: `${alert.severity}: ${alertTitle} - ${alert.placeName}`,
-            html,
-            emails: uniqueEmails,
-          });
-        } catch (emailErr) {
-          console.error(`[EmailService] Email channel failed (alertId=${alert.id}): ${emailErr.message}`);
         }
       }
     }
@@ -452,7 +411,7 @@ function createNotifier(customConfig, customDeps = {}) {
     }
 
     console.log(
-      `[PushService] Channels enabled: fcm=${isFcmEnabledFn()}, email=${emailNotifier.isEnabled()}, sms=${smsNotifier.isEnabled()} (minSeverity=${config.notifyMinSeverity}, timezone=${config.notifyTimezone})`
+      `[PushService] Channels enabled: fcm=${isFcmEnabledFn()}, sms=${smsNotifier.isEnabled()} (minSeverity=${config.notifyMinSeverity}, timezone=${config.notifyTimezone})`
     );
 
     await connectAndConsume();
@@ -486,7 +445,6 @@ function createNotifier(customConfig, customDeps = {}) {
       await connection.close().catch(() => {});
       connection = null;
     }
-    emailNotifier.close();
     await pool.end().catch(() => {});
     console.log('[PushService] Shutdown complete');
   }

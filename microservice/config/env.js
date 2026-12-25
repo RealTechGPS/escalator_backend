@@ -99,13 +99,6 @@ function loadConsumerConfig() {
 }
 
 function loadNotifierConfig() {
-  const smtpHost = optionalString('SMTP_HOST', '').trim();
-  const smtpPortRaw = optionalString('SMTP_PORT', '').trim();
-  const smtpPort = smtpPortRaw ? parsePositiveInt('SMTP_PORT') : 587;
-  const smtpUser = optionalString('SMTP_USER', '').trim();
-  const smtpPass = optionalString('SMTP_PASS', '');
-  const smtpFrom = optionalString('SMTP_FROM', '').trim();
-
   const smsApiUrl = optionalString('SMS_API_URL', '').trim();
   const smsAuthKey = optionalString('SMS_AUTH_KEY', '').trim();
   const smsSenderId = optionalString('SMS_SENDER_ID', '').trim();
@@ -121,14 +114,6 @@ function loadNotifierConfig() {
       'notification/config/firebase/escalator-notification.json'
     ).trim(),
     fcmChannelId: optionalString('FCM_CHANNEL_ID', 'escalator_alerts').trim(),
-    smtp: {
-      host: smtpHost,
-      port: smtpPort,
-      user: smtpUser,
-      pass: smtpPass,
-      from: smtpFrom,
-      enabled: Boolean(smtpHost && smtpFrom && (!smtpUser || smtpPass)),
-    },
     sms: {
       apiUrl: smsApiUrl,
       authKey: smsAuthKey,

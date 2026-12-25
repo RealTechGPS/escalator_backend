@@ -27,7 +27,6 @@ const { startSweepers } = require('../consumer/sweepers');
 const { createConsumer } = require('../consumer/rabbitmq-consumer');
 const { createProducer } = require('../producer/mqtt-producer');
 const { createNotifier } = require('../notification/pushNotification');
-const { getAlertEmailTemplate } = require('../notification/utils/emailTemplate');
 const { createSmsNotifier } = require('../notification/utils/smsNotifier');
 const { sanitizeData, sendFCMMultipleUser } = require('../notification/config/firebase/fcmTokenNotify');
 const { verifySchemaColumns, CONSUMER_REQUIRED_SCHEMA, NOTIFIER_REQUIRED_SCHEMA } = require('../config/schemaCheck');
@@ -868,7 +867,6 @@ async function testNotificationsAndChannels(pool, fx) {
   const inactivePlaceAlertId = inactivePlaceAlertRes.rows[0].id;
 
   const fcmCalls = [];
-  const emailCalls = [];
   const smsAxiosCalls = [];
 
   const smsNotifier = createSmsNotifier(
@@ -894,7 +892,6 @@ async function testNotificationsAndChannels(pool, fx) {
       notifyMinSeverity: 'WARNING',
       notifyTimezone: 'Asia/Kolkata',
       fcmChannelId: 'escalator_alerts',
-      smtp: { host: 'smtp.example.com', port: 587, from: 'alerts@example.com', enabled: true },
       sms: { enabled: true },
     },
     {
@@ -908,14 +905,6 @@ async function testNotificationsAndChannels(pool, fx) {
           failureCount: 1,
           invalidTokens: payload.tokens.includes(`tok_stale_${s}`) ? [`tok_stale_${s}`] : [],
         };
-      },
-      emailNotifier: {
-        isEnabled: () => true,
-        close: () => {},
-        sendEmailNotification: async (payload) => {
-          emailCalls.push(payload);
-          return true;
-        },
       },
       smsNotifier,
     }
@@ -938,15 +927,7 @@ async function testNotificationsAndChannels(pool, fx) {
   assert.equal(tokSet.has(`tok_stale_${s}`), false);
   assert.equal(tokSet.has(`tok_noaccess_${s}`), true);
 
-  // Verify Emails & HTML escaping & no media paths
-  assert.equal(emailCalls.length, 1);
-  assert.deepEqual(
-    emailCalls[0].emails.sort(),
-    [`admin_${s}@example.com`, `all_${s}@example.com`, `place_${s}@example.com`].sort()
-  );
-  assert.equal(emailCalls[0].html.includes('<script>alert(1)</script>'), false);
-  assert.equal(emailCalls[0].html.includes('&lt;script&gt;alert(1)&lt;/script&gt;'), true);
-  assert.equal(emailCalls[0].html.includes('secret_sftp'), false);
+  // Verify no media paths leak into FCM body
   assert.equal(fcmCalls[0].body.includes('secret_sftp'), false);
 
   // Verify SMS recipients & Axios params & no secret logged
@@ -971,12 +952,6 @@ async function testNotificationsAndChannels(pool, fx) {
     () => verifySchemaColumns(pool, { Alert: ['id', '__nonexistent_col__'] }, '[Test]'),
     /__nonexistent_col__/
   );
-
-  // Verify HTML escape directly
-  const escaped = getAlertEmailTemplate({ title: '<b>Test</b>', severity: 'CRITICAL', placeName: 'Mall & Co', formattedTime: '10:30' });
-  assert.equal(escaped.includes('<b>Test</b>'), false);
-  assert.equal(escaped.includes('&lt;b&gt;Test&lt;/b&gt;'), true);
-  assert.equal(escaped.includes('Mall &amp; Co'), true);
 
   // Verify FCM sanitizeData converts numbers/booleans and 500-token batching works
   const sanitized = sanitizeData({ a: 123, b: true, c: null, d: undefined, e: 'ok' });

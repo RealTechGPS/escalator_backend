@@ -115,12 +115,11 @@ Copy `.env.example` to `.env` and fill in environment-specific values. Never com
 | `NOTIFY_TIMEZONE` | Notifier | `Asia/Kolkata` | IANA timezone for alert notification timestamps |
 | `FIREBASE_SERVICE_ACCOUNT_PATH` | Notifier | `notification/config/firebase/escalator-notification.json` | Path to Firebase Admin service account JSON |
 | `FCM_CHANNEL_ID` | Notifier | `escalator_alerts` | Android FCM notification channel ID |
-| `SMTP_HOST`, `SMTP_PORT`, `SMTP_USER`, `SMTP_PASS`, `SMTP_FROM` | Notifier | Optional | SMTP settings (email enabled when host and from are set) |
 | `SMS_API_URL`, `SMS_AUTH_KEY`, `SMS_SENDER_ID`, `SMS_TEMPLATE` | Notifier | Optional | DLT SMS API settings |
 
 ## Firebase Setup
 
-Place the Firebase service account JSON file at `notification/config/firebase/escalator-notification.json` (gitignored) or set `FIREBASE_SERVICE_ACCOUNT_PATH`. If the file is missing, push notifications are disabled with a startup warning while email and SMS continue operating.
+Place the Firebase service account JSON file at `notification/config/firebase/escalator-notification.json` (gitignored) or set `FIREBASE_SERVICE_ACCOUNT_PATH`. If the file is missing, push notifications are disabled with a startup warning while SMS continues operating.
 
 ## SMS DLT Template Note
 
