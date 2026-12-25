@@ -961,6 +961,7 @@ Outbound commands (`DEVICE_STATUS`, `CAMERA_TEMP_URL`) queued via RabbitMQ (`esc
 - **2026-12-21:** Added weak `ETag`, `Last-Modified`, `If-None-Match` / `If-Modified-Since` `304 Not Modified`, and `If-Range` handling to gallery file responses (strictly after auth/scope/handover-cutoff checks) and updated gallery `Cache-Control` to `private, max-age=86400`. Alert media headers are unchanged.
 - **2026-12-21:** Added optional `posterName` on `GET /api/media/devices/:deviceId/files?kind=video`, paired from the cached image listing (stem match first, nearest-in-time within 60 s fallback, 1-to-1) after applying role scope and handover cutoff.
 - **2026-12-21:** Added read-only `GET /api/devices/health-analytics` endpoint returning OHLC (`open`, `close`, `min`, `max`, `sampleCount`) stats for `temp`, `cpu`, and `ram` from historical `DEVICE_STATUS` `SUCCESS` commands (with `Device.lastHealth` fallback).
+- **2026-12-25:** Added read-only `GET /api/alerts/daily-counts` endpoint returning KPI totals (`totalDevices`, `totalEvents`, `totalAlerts`) and paginated device counts including `0`-event devices (`eventsCount` = all severities, `alertsCount` = `WARNING` + `CRITICAL`).
 
 ---
 
@@ -1008,3 +1009,14 @@ Read-only browser for images and videos stored directly in SFTP device folders (
 - **Query Params:** `range` (`24h` | `7d` | `30d` | `all`, default `7d`), optional `orgId` (ignored for `USER`; out-of-scope `ADMIN` → `404`), optional `placeId` (out-of-scope `ADMIN` → `404`), optional `search` (`serialNo` / `name`).
 - **Success (`200`):** `{ success: true, data: { range, since, items: [{ id, serialNo, name, status, org, place, lastHealthAt, metrics: { temp, cpu, ram } }] } }` where each metric is `{ open, close, min, max, sampleCount } | null`, computed from ascending `DeviceCommand` rows (`command: "DEVICE_STATUS"`, `status: "SUCCESS"`) with fallback to `Device.lastHealth` when no command rows exist in range.
 - **Errors:** `400` (invalid `range`, `orgId`, `placeId`, `search`), `401`, `403`, `404` (`ADMIN` out-of-scope `orgId` / `placeId`).
+
+---
+
+## 13. Daily Event Count
+
+### `GET /api/alerts/daily-counts`
+- **Allowed Roles:** `SUPER_ADMIN`, `ADMIN`, `USER` (device list scoped via `getDeviceFilter`)
+- **Query Params:** `from`, `to` (optional ISO-8601 datetimes filtering `Alert.occurredAt`; `from > to` → `400`), `orgId` (optional; ignored for `USER`; out-of-scope `ADMIN` → `404`), `placeId` (optional; out-of-scope `ADMIN` → `404`), `deviceId` (optional), `sortBy` (`serialNo` | `events` | `alerts`, default `events`), `sortOrder` (`asc` | `desc`, default `desc`), `page` (default `1`), `limit` (default `20`, max `100`).
+- **Counting rule:** `eventsCount` = all `Alert` rows (`INFO`, `WARNING`, `CRITICAL`); `alertsCount` = `WARNING` + `CRITICAL` rows only. Includes all scoped devices even with `0` events/alerts.
+- **Success (`200`):** `{ success: true, data: { summary: { totalDevices, totalEvents, totalAlerts }, items: [{ deviceId, serialNo, deviceName, place, org, eventsCount, alertsCount }], pagination } }`.
+- **Errors:** `400`, `401`, `403`, `404` (`ADMIN` out-of-scope `orgId` / `placeId`).

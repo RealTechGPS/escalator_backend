@@ -62,6 +62,7 @@ function createCommandPublisher(customConfig, customDeps = {}) {
     customDeps.pool ||
     new Pool({
       connectionString: config.databaseUrl,
+      options: '-c timezone=UTC',
       max: 5,
       idleTimeoutMillis: 30000,
       connectionTimeoutMillis: 5000,

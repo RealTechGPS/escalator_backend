@@ -1,6 +1,6 @@
 import { env } from '../config/env.js';
 import { prisma } from '../config/prisma.js';
-import { getAlertFilter } from '../utils/access.js';
+import { getAlertFilter, getDeviceFilter } from '../utils/access.js';
 import { resolveAlertMediaPath, streamAlertMedia } from '../utils/sftp.js';
 import { getAdminAssignedOrgIds, parsePositiveInt } from './organization.controller.js';
 
@@ -513,3 +513,223 @@ const createAlertMediaHandler = (kind) => async (req, res, next) => {
 
 export const streamAlertImage = createAlertMediaHandler('image');
 export const streamAlertVideo = createAlertMediaHandler('video');
+
+const DAILY_COUNT_SORT_FIELDS = new Set(['serialNo', 'events', 'alerts']);
+
+export const getDailyEventCounts = async (req, res, next) => {
+  try {
+    const {
+      from: rawFrom,
+      to: rawTo,
+      orgId: rawOrgId,
+      placeId: rawPlaceId,
+      deviceId: rawDeviceId,
+      sortBy: rawSortBy = 'events',
+      sortOrder: rawSortOrder = 'desc',
+      page: rawPage,
+      limit: rawLimit,
+    } = req.query;
+
+    const page = rawPage === undefined ? 1 : parsePositiveInt(rawPage);
+    if (!page) {
+      return res.status(400).json({ success: false, message: 'Invalid page query parameter.' });
+    }
+
+    const limit = rawLimit === undefined ? 20 : parsePositiveInt(rawLimit, 100);
+    if (!limit) {
+      return res.status(400).json({
+        success: false,
+        message: 'Invalid limit query parameter (must be 1 to 100).',
+      });
+    }
+
+    if (typeof rawSortBy !== 'string' || !DAILY_COUNT_SORT_FIELDS.has(rawSortBy)) {
+      return res.status(400).json({
+        success: false,
+        message: 'Invalid sortBy query parameter (must be serialNo, events, or alerts).',
+      });
+    }
+
+    if (rawSortOrder !== 'asc' && rawSortOrder !== 'desc') {
+      return res.status(400).json({
+        success: false,
+        message: 'Invalid sortOrder query parameter (must be asc or desc).',
+      });
+    }
+
+    const fromParsed = parseIsoDateParam(rawFrom, 'from');
+    if (fromParsed.error) {
+      return res.status(400).json({ success: false, message: fromParsed.error });
+    }
+    const toParsed = parseIsoDateParam(rawTo, 'to');
+    if (toParsed.error) {
+      return res.status(400).json({ success: false, message: toParsed.error });
+    }
+    if (fromParsed.value && toParsed.value && fromParsed.value > toParsed.value) {
+      return res.status(400).json({
+        success: false,
+        message: 'Query parameter "from" must be earlier than or equal to "to".',
+      });
+    }
+
+    const orgIdCheck = await resolveOrgIdFilter(req, rawOrgId);
+    if (orgIdCheck.status) {
+      return res.status(orgIdCheck.status).json({
+        success: false,
+        message: orgIdCheck.message,
+      });
+    }
+
+    let placeId = null;
+    if (rawPlaceId !== undefined && rawPlaceId !== '') {
+      placeId = parsePositiveInt(rawPlaceId);
+      if (!placeId) {
+        return res.status(400).json({ success: false, message: 'Invalid placeId query parameter.' });
+      }
+      if (req.user.role === 'ADMIN') {
+        const place = await prisma.place.findUnique({
+          where: { id: placeId },
+          select: { orgId: true },
+        });
+        const assignedOrgIds = await getAdminAssignedOrgIds(req.user.id);
+        if (!place || !assignedOrgIds.includes(place.orgId)) {
+          return res.status(404).json({ success: false, message: 'Place not found.' });
+        }
+      }
+    }
+
+    let deviceId = null;
+    if (rawDeviceId !== undefined && rawDeviceId !== '') {
+      deviceId = parsePositiveInt(rawDeviceId);
+      if (!deviceId) {
+        return res.status(400).json({ success: false, message: 'Invalid deviceId query parameter.' });
+      }
+    }
+
+    const scopeFilter = await getDeviceFilter(req.user);
+    const deviceClauses = [scopeFilter, { serialNo: { not: '' } }];
+    if (req.user.role === 'SUPER_ADMIN') {
+      deviceClauses.push({ status: { not: 'RETIRED' } });
+    }
+    if (orgIdCheck.value !== null) {
+      deviceClauses.push({ assignments: { some: { returnedAt: null, orgId: orgIdCheck.value } } });
+    }
+    if (placeId !== null) {
+      deviceClauses.push({ assignments: { some: { returnedAt: null, placeId } } });
+    }
+    if (deviceId !== null) {
+      deviceClauses.push({ id: deviceId });
+    }
+
+    const devices = await prisma.device.findMany({
+      where: { AND: deviceClauses },
+      select: {
+        id: true,
+        serialNo: true,
+        name: true,
+        assignments: {
+          where: { returnedAt: null },
+          take: 1,
+          orderBy: [{ assignedAt: 'desc' }, { id: 'desc' }],
+          select: {
+            org: { select: { id: true, name: true } },
+            place: { select: { id: true, name: true, type: true } },
+          },
+        },
+      },
+    });
+
+    if (devices.length === 0) {
+      return res.status(200).json({
+        success: true,
+        data: {
+          summary: { totalDevices: 0, totalEvents: 0, totalAlerts: 0 },
+          items: [],
+          pagination: { page, limit, total: 0, totalPages: 0 },
+        },
+      });
+    }
+
+    const deviceIds = devices.map((d) => d.id);
+    const alertBaseWhere = {
+      deviceId: { in: deviceIds },
+      ...(fromParsed.value || toParsed.value
+        ? {
+            occurredAt: {
+              ...(fromParsed.value ? { gte: fromParsed.value } : {}),
+              ...(toParsed.value ? { lte: toParsed.value } : {}),
+            },
+          }
+        : {}),
+    };
+
+    const [eventGroups, alertGroups] = await Promise.all([
+      prisma.alert.groupBy({
+        by: ['deviceId'],
+        where: alertBaseWhere,
+        _count: { _all: true },
+      }),
+      prisma.alert.groupBy({
+        by: ['deviceId'],
+        where: { ...alertBaseWhere, severity: { in: ['WARNING', 'CRITICAL'] } },
+        _count: { _all: true },
+      }),
+    ]);
+
+    const eventsByDevice = new Map(eventGroups.map((g) => [g.deviceId, g._count._all]));
+    const alertsByDevice = new Map(alertGroups.map((g) => [g.deviceId, g._count._all]));
+
+    let totalEvents = 0;
+    let totalAlerts = 0;
+    const rows = devices.map((d) => {
+      const eventsCount = eventsByDevice.get(d.id) ?? 0;
+      const alertsCount = alertsByDevice.get(d.id) ?? 0;
+      totalEvents += eventsCount;
+      totalAlerts += alertsCount;
+      const active = d.assignments?.[0] ?? null;
+      return {
+        deviceId: d.id,
+        serialNo: d.serialNo,
+        deviceName: d.name,
+        place: active?.place ?? null,
+        org: active?.org ?? null,
+        eventsCount,
+        alertsCount,
+      };
+    });
+
+    const dir = rawSortOrder === 'asc' ? 1 : -1;
+    rows.sort((a, b) => {
+      if (rawSortBy === 'serialNo') {
+        return a.serialNo.localeCompare(b.serialNo) * dir || a.deviceId - b.deviceId;
+      }
+      const field = rawSortBy === 'alerts' ? 'alertsCount' : 'eventsCount';
+      if (a[field] !== b[field]) return (a[field] - b[field]) * dir;
+      return a.serialNo.localeCompare(b.serialNo);
+    });
+
+    const total = rows.length;
+    const start = (page - 1) * limit;
+    const items = rows.slice(start, start + limit);
+
+    return res.status(200).json({
+      success: true,
+      data: {
+        summary: {
+          totalDevices: total,
+          totalEvents,
+          totalAlerts,
+        },
+        items,
+        pagination: {
+          page,
+          limit,
+          total,
+          totalPages: total === 0 ? 0 : Math.ceil(total / limit),
+        },
+      },
+    });
+  } catch (err) {
+    return next(err);
+  }
+};

@@ -5,7 +5,10 @@ import { env } from './env.js';
 const globalForPrisma = globalThis;
 
 const createPrismaClient = () => {
-  const adapter = new PrismaPg({ connectionString: env.databaseUrl });
+  const adapter = new PrismaPg({
+    connectionString: env.databaseUrl,
+    options: '-c timezone=UTC',
+  });
   return new PrismaClient({
     adapter,
     log: env.isProduction ? ['error'] : ['warn', 'error'],

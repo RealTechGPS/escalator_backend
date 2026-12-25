@@ -23,6 +23,7 @@ function createConsumer(customConfig, customDeps = {}) {
   // event/response transactions queue smoothly without exhausting PostgreSQL connections.
   const pool = customDeps.pool || new Pool({
     connectionString: config.databaseUrl,
+    options: '-c timezone=UTC',
     max: 20,
     idleTimeoutMillis: 30000,
     connectionTimeoutMillis: 5000,

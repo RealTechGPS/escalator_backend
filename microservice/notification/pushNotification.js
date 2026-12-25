@@ -143,6 +143,7 @@ function createNotifier(customConfig, customDeps = {}) {
   // Pool max sized to 10; combined with consumer's 20 keeps total microservice connections under 30.
   const pool = customDeps.pool || new Pool({
     connectionString: config.databaseUrl,
+    options: '-c timezone=UTC',
     max: 10,
     idleTimeoutMillis: 30000,
     connectionTimeoutMillis: 5000,
