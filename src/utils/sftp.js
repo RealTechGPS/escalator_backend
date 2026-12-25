@@ -966,7 +966,14 @@ export const streamSftpFile = ({
  * Stream an alert image or video directly from the SFTP server to the Express response.
  * Keeps existing signature and behavior unchanged for callers.
  */
-export const streamAlertMedia = ({ req, res, alertId, remotePath, sftpConfig = env.sftp }) =>
+export const streamAlertMedia = ({
+  req,
+  res,
+  alertId,
+  remotePath,
+  contentDisposition = 'inline',
+  sftpConfig = env.sftp,
+}) =>
   streamSftpFile({
     req,
     res,
@@ -974,7 +981,7 @@ export const streamAlertMedia = ({ req, res, alertId, remotePath, sftpConfig = e
     idLabel: 'alertId',
     resourceId: alertId,
     remotePath,
-    contentDisposition: 'inline',
+    contentDisposition,
     cacheControl: 'private, max-age=60',
     sftpConfig,
   });

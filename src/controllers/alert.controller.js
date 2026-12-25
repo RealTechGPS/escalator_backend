@@ -1,7 +1,8 @@
+import path from 'node:path';
 import { env } from '../config/env.js';
 import { prisma } from '../config/prisma.js';
 import { getAlertFilter, getDeviceFilter } from '../utils/access.js';
-import { resolveAlertMediaPath, streamAlertMedia } from '../utils/sftp.js';
+import { buildContentDisposition, resolveAlertMediaPath, streamAlertMedia } from '../utils/sftp.js';
 import { getAdminAssignedOrgIds, parsePositiveInt } from './organization.controller.js';
 
 const ALERT_TYPES = [
@@ -504,7 +505,19 @@ const createAlertMediaHandler = (kind) => async (req, res, next) => {
       });
     }
 
-    await streamAlertMedia({ req, res, alertId: id, remotePath });
+    const wantsDownload = req.query.download === '1' || req.query.download === 'true';
+    if (wantsDownload && req.user.role === 'USER') {
+      return res.status(403).json({
+        success: false,
+        message: 'You do not have permission to download media.',
+      });
+    }
+
+    const contentDisposition = wantsDownload
+      ? buildContentDisposition(path.posix.basename(remotePath))
+      : 'inline';
+
+    await streamAlertMedia({ req, res, alertId: id, remotePath, contentDisposition });
     return undefined;
   } catch (err) {
     return next(err);
