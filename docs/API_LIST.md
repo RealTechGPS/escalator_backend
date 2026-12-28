@@ -794,7 +794,7 @@ Setting the same status again always returns `200`. Any transition not marked `2
 
 ## 9. Alerts (`/api/alerts`)
 
-Read-only alert listing, aggregations, detail view, and SFTP media streaming proxy.
+Read-only alert listing, aggregations, and detail view.
 
 - **Scope (`src/utils/access.js` → `getAlertFilter(user)`):**
   - `SUPER_ADMIN`: all alerts.
@@ -802,8 +802,7 @@ Read-only alert listing, aggregations, detail view, and SFTP media streaming pro
   - `USER`: alerts in their own `orgId`; `accessType: "ALL"` sees all org alerts, `accessType: "SELECTED"` sees alerts whose stored `placeId` is in `PlaceAccess` OR whose stored `deviceId` is in `DeviceAccess`.
   - Historical alerts remain visible even if the device was later returned or reassigned.
   - Out-of-scope alert IDs and `ADMIN` out-of-scope `orgId` filters return **`404`**.
-- **Sensitive fields:** `imagePath` and `videoPath` are **never** returned by any endpoint. `rawPayload` is returned **only** by `GET /api/alerts/:id` when called by `SUPER_ADMIN`.
-- **Optional SFTP env vars (names only):** `SFTP_HOST`, `SFTP_PORT` (default `22`), `SFTP_USERNAME`, `SFTP_PASSWORD`, `SFTP_BASE_PATH` (default `/ftp/RTGAIESC`), `SFTP_IMAGE_DIR` (default `Images`), `SFTP_VIDEO_DIR` (default `Videos`), `SFTP_TIMEOUT_MS` (default `10000`), `SFTP_MAX_CONNECTIONS` (default `5`), `SFTP_HOST_KEY_SHA256` (optional; accepts hex with or without colons, or base64, with or without `SHA256:` prefix; logs a one-time startup warning when unset while SFTP is enabled).
+- **Media fields:** Raw `imagePath` and `videoPath` are **never** returned by any endpoint. Responses return `hasImage`, `hasVideo`, `imageName`, and `videoName` (validated filenames only, with any legacy `<serialNo>/` or `Images/`/`Videos/` prefix stripped). The frontend builds direct HTTPS URLs using `VITE_MEDIA_BASE_URL` as `<VITE_MEDIA_BASE_URL>/<device.serialNo>/<Images|Videos>/<fileName>`. `rawPayload` is returned **only** by `GET /api/alerts/:id` when called by `SUPER_ADMIN`.
 
 ### `GET /api/alerts`
 - **Allowed Roles:** `SUPER_ADMIN`, `ADMIN`, `USER`
@@ -840,7 +839,9 @@ Read-only alert listing, aggregations, detail view, and SFTP media streaming pro
           "place": { "id": 2, "name": "Lift 1", "type": "LIFT" },
           "device": { "id": 3, "serialNo": "RTGAIESC001", "name": "Lift 1 Cam" },
           "hasImage": true,
-          "hasVideo": true
+          "hasVideo": true,
+          "imageName": "RTGAIESC001_20261219_051000_S04.jpg",
+          "videoName": "RTGAIESC001_20261219_051000_S04.mp4"
         }
       ],
       "pagination": { "page": 1, "limit": 20, "total": 1, "totalPages": 1 }
@@ -881,16 +882,6 @@ Read-only alert listing, aggregations, detail view, and SFTP media streaming pro
 - **Allowed Roles:** `SUPER_ADMIN`, `ADMIN`, `USER`
 - **Success (`200`):** Same fields as a list item, plus `rawPayload` (`Json | null`) **only** when called by `SUPER_ADMIN`.
 - **Errors:** `400` (`"Invalid alert ID."`), `401`, `403`, `404` (`"Alert not found."`).
-
-### `GET /api/alerts/:id/image`
-- **Allowed Roles:** `SUPER_ADMIN`, `ADMIN`, `USER` (cookie auth, same scope as `GET /api/alerts/:id`)
-- **Behavior:** Streams the alert image from SFTP strictly under `<SFTP_BASE_PATH>/<Device.serialNo>/`. Sets `Content-Type`, `Content-Length`, `Accept-Ranges: bytes`, `Content-Disposition: inline`, `Cache-Control: private, max-age=60`. Supports single byte `Range` (`206` + `Content-Range`; invalid → `416`).
-- **Errors:** `400` (invalid ID), `401`, `403`, `404` (alert not found / out-of-scope / no image path stored / file missing on SFTP), `416` (invalid range), `502` (SFTP connect/auth/timeout/stream error, generic message only), `503` (SFTP not configured or `SFTP_MAX_CONNECTIONS` reached).
-
-### `GET /api/alerts/:id/video`
-- **Allowed Roles:** `SUPER_ADMIN`, `ADMIN`, `USER` (cookie auth, same scope as `GET /api/alerts/:id`)
-- **Behavior:** Same streaming, headers, `Range` seeking (`206` / `416`), concurrency cap, and error contract as `GET /api/alerts/:id/image`, using `videoPath` and `SFTP_VIDEO_DIR`.
-- **Errors:** `400`, `401`, `403`, `404`, `416`, `502`, `503`.
 
 ---
 
@@ -967,38 +958,28 @@ Outbound commands (`DEVICE_STATUS`, `CAMERA_TEMP_URL`) queued via RabbitMQ (`esc
 
 ## 11. Media Gallery (`/api/media`)
 
-Read-only browser for images and videos stored directly in SFTP device folders (`<SFTP_BASE_PATH>/<Device.serialNo>/<SFTP_IMAGE_DIR|SFTP_VIDEO_DIR>/`), with no database media rows involved.
+Read-only browser for alert-attached images and videos queried directly from PostgreSQL `Alert` rows (`imagePath` / `videoPath` non-null and non-empty). The backend returns validated filenames only; the frontend fetches media directly from `VITE_MEDIA_BASE_URL/<serialNo>/<Images|Videos>/<name>`.
 
 ### Role Matrix
 
 | Action | `SUPER_ADMIN` | `ADMIN` | `USER` |
 |---|---|---|---|
 | List devices | All non-`RETIRED` devices with a `serialNo` | `ASSIGNED` devices in `AdminOrg` | `ASSIGNED` devices in own org (`ALL`: all active places; `SELECTED`: `DeviceAccess` or `PlaceAccess`) |
-| List / view files (`inline`) | All files in folder | Only `modifiedAt >= currentAssignment.assignedAt` | Only `modifiedAt >= currentAssignment.assignedAt` |
-| Download (`?download=1`) | Allowed (`Content-Disposition: attachment`) | Allowed (`Content-Disposition: attachment`) | Denied (`403`) |
+| List files | All alert media rows for the device | Only `occurredAt >= handoverCutoff` | Only `occurredAt >= handoverCutoff` |
 
-- **Handover cutoff rule:** For `ADMIN` and `USER`, `getMediaCutoff(deviceId, currentOrgId)` finds the most recent assignment of the device whose `orgId` differs from the current open assignment (`returnedAt IS NULL`). If none exists (the device has only ever belonged to `currentOrgId`), there is **no cutoff** and all files in the folder are visible. If one exists, the cutoff is the earliest `assignedAt` of the current organization's unbroken run after that other-org assignment began, and only files with `modifiedAt >= cutoff` (inclusive) are listed or streamed (`404` on direct stream of an older file). Repeated assign/return cycles inside the same organization do not move the cutoff. Example: `A` only → no cutoff; `A → B` → `B`'s cutoff is `B`'s first assignment start (`A` gets `404`); `A → B → A` → cutoff is the start of `A`'s second run. `SUPER_ADMIN` always sees all files. Devices without a current open assignment return `404` for `ADMIN` and `USER`.
-- **Accepted download limitation:** Blocking `?download=1` for `USER` stops the server-initiated download action only; a `USER` can still save an image that the browser displays inline.
-- **Listing cache & safety:** Directory metadata is cached in memory per `serialNo:kind` (TTL 30 s, max 100 entries, capped at 50,000 files with `truncated: true`). Role scope and `assignedAt` cutoff filters run **after** reading the cache on every request. Remote paths are never returned or logged.
-- **Optional SFTP env var (names only):** `SFTP_QUEUE_WAIT_MS` (default `10000`, FIFO wait before returning `503` when the pooled SFTP slots are full).
+- **Handover cutoff rule:** For `ADMIN` and `USER`, `getMediaCutoff(deviceId, currentOrgId)` finds the most recent assignment of the device whose `orgId` differs from the current open assignment (`returnedAt IS NULL`). If none exists, there is no cutoff. Otherwise, only alert media rows with `occurredAt >= cutoff` are returned. `SUPER_ADMIN` sees all rows. Devices without a current open assignment return `404` for `ADMIN` and `USER`.
 
 ### `GET /api/media/devices`
 - **Allowed Roles:** `SUPER_ADMIN`, `ADMIN`, `USER`
-- **Query Params:** `search` (optional, case-insensitive on `serialNo`, `name`, or active `place.name`), `page` (default `1`), `limit` (default `20`, max `100`).
+- **Query Params:** `search` (optional, case-insensitive on `serialNo`, `name`, or active `place.name`), `orgId` (optional for `SUPER_ADMIN`/`ADMIN`), `page` (default `1`), `limit` (default `20`, max `100`).
 - **Success (`200`):** `{ success: true, data: { items: [{ id, serialNo, name, status, place, org }], pagination } }`.
-- **Errors:** `400`, `401`, `403`.
+- **Errors:** `400`, `401`, `403`, `404` (`ADMIN` out-of-scope `orgId`).
 
 ### `GET /api/media/devices/:deviceId/files`
 - **Allowed Roles:** `SUPER_ADMIN`, `ADMIN`, `USER`
-- **Query Params:** `kind` (`image` | `video`, required), `from`, `to` (optional ISO date/datetime filtering `modifiedAt`), `page` (default `1`), `limit` (default `24`, max `100`).
-- **Success (`200`):** `{ success: true, data: { items: [{ name, kind, size, modifiedAt, contentType, posterName? }], pagination, truncated } }` (newest first by `modifiedAt`). For `kind=video`, `posterName` is the paired image filename (stem match first, nearest-in-time within 60 s fallback, each image used at most once, computed after applying scope and handover cutoff to both listings) or `null`. Missing SFTP folder returns empty `items` (`200`).
-- **Errors:** `400` (invalid ID, `kind`, `from`/`to`, `from > to`, `page`, `limit`), `401`, `403`, `404` (device missing/out-of-scope/unassigned), `502` (SFTP error), `503` (SFTP not configured or pool queue wait timed out).
-
-### `GET /api/media/devices/:deviceId/files/:kind/:name`
-- **Allowed Roles:** `SUPER_ADMIN`, `ADMIN`, `USER` (`USER` receives `403` when `?download=1`).
-- **Validation:** `:name` must be a single segment matching `^[A-Za-z0-9._ \-()]+$` with no leading dot, slash, backslash, `..`, null byte, or control characters, and an extension matching `:kind` (`jpg/jpeg/png/webp` or `mp4/webm/mov/mkv`).
-- **Headers:** `Content-Type`, `Accept-Ranges: bytes`, `Cache-Control: private, max-age=86400` (no `immutable`), weak `ETag` (`size + mtime`), `Last-Modified`, `Content-Disposition: inline` (or RFC 5987 `attachment; filename="..."; filename*=UTF-8''...` when `?download=1`). Supports conditional `304 Not Modified` (`If-None-Match` / `If-Modified-Since`, evaluated strictly **after** auth, scope, and handover-cutoff checks so `403`/`404` always wins over `304`), single byte `Range` (`206` / `416`), and `If-Range` (returns full `200` on validator mismatch).
-- **Errors:** `400`, `401`, `403` (`USER` download), `404` (device or file missing / older than `assignedAt`), `416`, `502`, `503`.
+- **Query Params:** `kind` (`image` | `video`, required), `from`, `to` (optional ISO date/datetime filtering `occurredAt`), `page` (default `1`), `limit` (default `24`, max `100`).
+- **Success (`200`):** `{ success: true, data: { serialNo, items: [{ id, name, kind, serialNo, modifiedAt, contentType, posterName? }], pagination, truncated: false } }` (newest first by `occurredAt`). For `kind=video`, `posterName` is the extracted image filename from the same `Alert` row or `null`.
+- **Errors:** `400` (invalid ID, `kind`, `from`/`to`, `from > to`, `page`, `limit`), `401`, `403`, `404` (device missing/out-of-scope/unassigned).
 
 ---
 
