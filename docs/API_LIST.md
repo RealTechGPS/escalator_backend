@@ -978,7 +978,7 @@ Read-only browser for alert-attached images and videos queried directly from Pos
 ### `GET /api/media/devices/:deviceId/files`
 - **Allowed Roles:** `SUPER_ADMIN`, `ADMIN`, `USER`
 - **Query Params:** `kind` (`image` | `video`, required), `from`, `to` (optional ISO date/datetime filtering `occurredAt`), `page` (default `1`), `limit` (default `24`, max `100`).
-- **Success (`200`):** `{ success: true, data: { serialNo, items: [{ id, name, kind, serialNo, modifiedAt, contentType, posterName? }], pagination, truncated: false } }` (newest first by `occurredAt`). For `kind=video`, `posterName` is the extracted image filename from the same `Alert` row or `null`.
+- **Success (`200`):** `{ success: true, data: { serialNo, items: [{ id, eventId, scenario, operatingMode, type, severity, title, description, name, kind, serialNo, modifiedAt, occurredAt, receivedAt, contentType, posterName? }], pagination, truncated: false } }` (newest first by `occurredAt`). For `kind=video`, `posterName` is the extracted image filename from the same `Alert` row or `null`.
 - **Errors:** `400` (invalid ID, `kind`, `from`/`to`, `from > to`, `page`, `limit`), `401`, `403`, `404` (device missing/out-of-scope/unassigned).
 
 ---

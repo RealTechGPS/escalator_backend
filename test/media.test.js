@@ -135,8 +135,11 @@ test('listMediaDevices and listMediaFiles read DB rows with handover cutoff and 
         placeId: placeB.id,
         deviceId: device.id,
         scenario: 4,
+        operatingMode: 'lift',
         type: 'LIFT_EMERGENCY',
         severity: 'CRITICAL',
+        title: 'Lift Emergency Detected',
+        description: 'Test emergency description',
         imagePath: `Images/new_shot.jpg`,
         videoPath: `Videos/new_clip.mp4`,
         occurredAt: t3,
@@ -176,6 +179,15 @@ test('listMediaDevices and listMediaFiles read DB rows with handover cutoff and 
     assert.equal(userVideos.jsonBody.data.items.length, 1);
     assert.equal(userVideos.jsonBody.data.items[0].name, 'new_clip.mp4');
     assert.equal(userVideos.jsonBody.data.items[0].posterName, 'new_shot.jpg');
+    assert.equal(userVideos.jsonBody.data.items[0].eventId, `evt_new_${stamp}`);
+    assert.equal(userVideos.jsonBody.data.items[0].scenario, 4);
+    assert.equal(userVideos.jsonBody.data.items[0].operatingMode, 'lift');
+    assert.equal(userVideos.jsonBody.data.items[0].type, 'LIFT_EMERGENCY');
+    assert.equal(userVideos.jsonBody.data.items[0].severity, 'CRITICAL');
+    assert.equal(userVideos.jsonBody.data.items[0].title, 'Lift Emergency Detected');
+    assert.equal(userVideos.jsonBody.data.items[0].description, 'Test emergency description');
+    assert.equal(userVideos.jsonBody.data.items[0].occurredAt, t3.toISOString());
+    assert.ok(userVideos.jsonBody.data.items[0].receivedAt);
   } finally {
     await prisma.alert.deleteMany({ where: { deviceId: device.id } });
     await prisma.deviceAssignment.deleteMany({ where: { deviceId: device.id } });
