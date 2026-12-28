@@ -1,8 +1,6 @@
-import path from 'node:path';
-import { env } from '../config/env.js';
 import { prisma } from '../config/prisma.js';
 import { getAlertFilter, getDeviceFilter } from '../utils/access.js';
-import { buildContentDisposition, resolveAlertMediaPath, streamAlertMedia } from '../utils/sftp.js';
+import { extractMediaFileName } from '../utils/media.js';
 import { getAdminAssignedOrgIds, parsePositiveInt } from './organization.controller.js';
 
 const ALERT_TYPES = [
@@ -64,18 +62,10 @@ const ALERT_DETAIL_ADMIN_SELECT = {
   rawPayload: true,
 };
 
-const ALERT_MEDIA_SELECT = {
-  id: true,
-  imagePath: true,
-  videoPath: true,
-  device: {
-    select: {
-      serialNo: true,
-    },
-  },
-};
-
 const formatAlert = (row, { includeRawPayload = false } = {}) => {
+  const imageName = extractMediaFileName(row.imagePath, row.device?.serialNo, 'image');
+  const videoName = extractMediaFileName(row.videoPath, row.device?.serialNo, 'video');
+
   const payload = {
     id: row.id,
     eventId: row.eventId,
@@ -92,8 +82,10 @@ const formatAlert = (row, { includeRawPayload = false } = {}) => {
     org: row.org,
     place: row.place,
     device: row.device,
-    hasImage: Boolean(row.imagePath),
-    hasVideo: Boolean(row.videoPath),
+    hasImage: Boolean(imageName),
+    hasVideo: Boolean(videoName),
+    imageName,
+    videoName,
   };
 
   if (includeRawPayload) {
@@ -448,84 +440,6 @@ export const getAlertById = async (req, res, next) => {
     return next(err);
   }
 };
-
-const createAlertMediaHandler = (kind) => async (req, res, next) => {
-  try {
-    const id = parsePositiveInt(req.params.id);
-    if (!id) {
-      return res.status(400).json({
-        success: false,
-        message: 'Invalid alert ID.',
-      });
-    }
-
-    if (!env.sftp.enabled) {
-      return res.status(503).json({
-        success: false,
-        message: 'Media service is not configured.',
-      });
-    }
-
-    const scopeFilter = await getAlertFilter(req.user);
-    const alert = await prisma.alert.findFirst({
-      where: { AND: [{ id }, scopeFilter] },
-      select: ALERT_MEDIA_SELECT,
-    });
-
-    if (!alert) {
-      return res.status(404).json({
-        success: false,
-        message: 'Alert not found.',
-      });
-    }
-
-    const storedPath = kind === 'image' ? alert.imagePath : alert.videoPath;
-    if (!storedPath) {
-      return res.status(404).json({
-        success: false,
-        message: kind === 'image' ? 'Image not available for this alert.' : 'Video not available for this alert.',
-      });
-    }
-
-    const mediaDir = kind === 'image' ? env.sftp.imageDir : env.sftp.videoDir;
-    const remotePath = resolveAlertMediaPath({
-      basePath: env.sftp.basePath,
-      serialNo: alert.device?.serialNo,
-      storedPath,
-      mediaDir,
-      imageDir: env.sftp.imageDir,
-      videoDir: env.sftp.videoDir,
-    });
-
-    if (!remotePath) {
-      console.error(`[AlertMedia] alertId=${id} error=INVALID_STORED_PATH`);
-      return res.status(404).json({
-        success: false,
-        message: 'Media file not available.',
-      });
-    }
-
-    const wantsDownload = req.query.download === '1' || req.query.download === 'true';
-    if (wantsDownload && req.user.role === 'USER') {
-      return res.status(403).json({
-        success: false,
-        message: 'You do not have permission to download media.',
-      });
-    }
-
-    const contentDisposition = wantsDownload
-      ? buildContentDisposition(path.posix.basename(remotePath))
-      : 'inline';
-
-    await streamAlertMedia({ req, res, alertId: id, remotePath, contentDisposition });
-    return undefined;
-  } catch (err) {
-    return next(err);
-  }
-};
-
-export const streamAlertImage = createAlertMediaHandler('image');
-export const streamAlertVideo = createAlertMediaHandler('video');
 
 const DAILY_COUNT_SORT_FIELDS = new Set(['serialNo', 'events', 'alerts']);
 

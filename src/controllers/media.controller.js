@@ -1,76 +1,12 @@
-import path from 'node:path';
-import { env } from '../config/env.js';
 import { prisma } from '../config/prisma.js';
 import { getDeviceFilter } from '../utils/access.js';
-import {
-  buildContentDisposition,
-  isValidMediaFileName,
-  listDeviceMediaFiles,
-  resolveGalleryMediaPath,
-  streamSftpFile,
-} from '../utils/sftp.js';
+import { extractMediaFileName, getMediaContentType } from '../utils/media.js';
 import { getAdminAssignedOrgIds, parsePositiveInt } from './organization.controller.js';
 
 const ISO_DATE_REGEX =
   /^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?(?:Z|[+-]\d{2}:?\d{2})?)?$/i;
 
 const VALID_KINDS = new Set(['image', 'video']);
-const POSTER_TIME_WINDOW_MS = 60_000;
-
-const getFileStem = (name) => path.posix.basename(String(name || ''), path.posix.extname(String(name || '')));
-
-/**
- * Pair videos with eligible image posters (1-to-1: each image used at most once).
- * Pass 1: exact filename stem match (case-sensitive).
- * Pass 2: nearest-in-time unused image within 60 s.
- * Both inputs must already be filtered by role scope and handover cutoff.
- */
-export const pairVideoPosters = (videos, images) => {
-  const usedImages = new Set();
-  const result = new Map();
-
-  const imageByStem = new Map();
-  for (const img of images) {
-    const stem = getFileStem(img.name);
-    if (!imageByStem.has(stem)) {
-      imageByStem.set(stem, img);
-    }
-  }
-
-  // Pass 1: exact stem match.
-  const unmatchedVideos = [];
-  for (const vid of videos) {
-    const candidate = imageByStem.get(getFileStem(vid.name));
-    if (candidate && !usedImages.has(candidate.name)) {
-      usedImages.add(candidate.name);
-      result.set(vid.name, candidate.name);
-    } else {
-      unmatchedVideos.push(vid);
-    }
-  }
-
-  // Pass 2: nearest-in-time within 60 s.
-  for (const vid of unmatchedVideos) {
-    let bestImg = null;
-    let bestDiff = Infinity;
-    for (const img of images) {
-      if (usedImages.has(img.name)) continue;
-      const diff = Math.abs(img.mtimeMs - vid.mtimeMs);
-      if (diff <= POSTER_TIME_WINDOW_MS && diff < bestDiff) {
-        bestDiff = diff;
-        bestImg = img;
-      }
-    }
-    if (bestImg) {
-      usedImages.add(bestImg.name);
-      result.set(vid.name, bestImg.name);
-    } else {
-      result.set(vid.name, null);
-    }
-  }
-
-  return result;
-};
 
 const MEDIA_DEVICE_SELECT = {
   id: true,
@@ -181,15 +117,14 @@ const resolveAuthorizedDevice = async (user, deviceId) => {
     return null;
   }
 
-  let cutoffMs = null;
+  let cutoffDate = null;
   if (user.role !== 'SUPER_ADMIN') {
-    const cutoffDate = await getMediaCutoff(device.id, activeAssignment.org.id);
-    cutoffMs = cutoffDate ? cutoffDate.getTime() : null;
+    cutoffDate = await getMediaCutoff(device.id, activeAssignment.org.id);
   }
 
   return {
     device,
-    cutoffMs,
+    cutoffDate,
   };
 };
 
@@ -354,13 +289,6 @@ export const listMediaFiles = async (req, res, next) => {
       });
     }
 
-    if (!env.sftp.enabled) {
-      return res.status(503).json({
-        success: false,
-        message: 'Media service is not configured.',
-      });
-    }
-
     const authorized = await resolveAuthorizedDevice(req.user, deviceId);
     if (!authorized) {
       return res.status(404).json({
@@ -369,74 +297,82 @@ export const listMediaFiles = async (req, res, next) => {
       });
     }
 
-    let listing;
-    try {
-      listing = await listDeviceMediaFiles({
-        serialNo: authorized.device.serialNo,
+    const serialNo = authorized.device.serialNo;
+    const pathField = rawKind === 'image' ? 'imagePath' : 'videoPath';
+    const clauses = [
+      { deviceId },
+      { [pathField]: { not: null } },
+      { [pathField]: { not: '' } },
+    ];
+    if (authorized.cutoffDate) {
+      clauses.push({ occurredAt: { gte: authorized.cutoffDate } });
+    }
+    if (fromParsed.value) {
+      clauses.push({ occurredAt: { gte: fromParsed.value } });
+    }
+    if (toParsed.value) {
+      clauses.push({ occurredAt: { lte: toParsed.value } });
+    }
+
+    const where = { AND: clauses };
+
+    const [rows, total] = await Promise.all([
+      prisma.alert.findMany({
+        where,
+        orderBy: [{ occurredAt: 'desc' }, { id: 'desc' }],
+        skip: (page - 1) * limit,
+        take: limit,
+        select: {
+          id: true,
+          eventId: true,
+          scenario: true,
+          operatingMode: true,
+          type: true,
+          severity: true,
+          title: true,
+          description: true,
+          imagePath: true,
+          videoPath: true,
+          occurredAt: true,
+          receivedAt: true,
+        },
+      }),
+      prisma.alert.count({ where }),
+    ]);
+
+    const items = [];
+    for (const row of rows) {
+      const storedPath = rawKind === 'image' ? row.imagePath : row.videoPath;
+      const name = extractMediaFileName(storedPath, serialNo, rawKind);
+      if (!name) continue;
+
+      const posterName =
+        rawKind === 'video' ? extractMediaFileName(row.imagePath, serialNo, 'image') : undefined;
+
+      items.push({
+        id: row.id,
+        eventId: row.eventId,
+        scenario: row.scenario,
+        operatingMode: row.operatingMode ?? null,
+        type: row.type,
+        severity: row.severity,
+        title: row.title ?? null,
+        description: row.description ?? null,
+        name,
         kind: rawKind,
-        deviceId,
-        sftpConfig: env.sftp,
-      });
-    } catch (err) {
-      if (err?.code === 'SFTP_BUSY') {
-        return res.status(503).json({
-          success: false,
-          message: 'Media service is busy. Please try again shortly.',
-        });
-      }
-      return res.status(502).json({
-        success: false,
-        message: 'Unable to retrieve media from server.',
+        serialNo,
+        modifiedAt: row.occurredAt.toISOString(),
+        occurredAt: row.occurredAt.toISOString(),
+        receivedAt: row.receivedAt.toISOString(),
+        contentType: getMediaContentType(name),
+        ...(rawKind === 'video' ? { posterName: posterName ?? null } : {}),
       });
     }
-
-    const fromMs = fromParsed.value ? fromParsed.value.getTime() : null;
-    const toMs = toParsed.value ? toParsed.value.getTime() : null;
-    const cutoffMs = authorized.cutoffMs;
-
-    // Apply role assignment cutoff and date range AFTER reading from the shared metadata cache.
-    const filtered = listing.files.filter((item) => {
-      if (cutoffMs !== null && item.mtimeMs < cutoffMs) return false;
-      if (fromMs !== null && item.mtimeMs < fromMs) return false;
-      if (toMs !== null && item.mtimeMs > toMs) return false;
-      return true;
-    });
-
-    const total = filtered.length;
-    const start = (page - 1) * limit;
-    const pageSlice = filtered.slice(start, start + limit);
-
-    let posterMap = null;
-    if (rawKind === 'video' && pageSlice.length > 0) {
-      try {
-        const imgListing = await listDeviceMediaFiles({
-          serialNo: authorized.device.serialNo,
-          kind: 'image',
-          deviceId,
-          sftpConfig: env.sftp,
-        });
-        // Apply the exact same handover cutoff to candidate poster images before pairing.
-        const eligibleImages = cutoffMs === null
-          ? imgListing.files
-          : imgListing.files.filter((img) => img.mtimeMs >= cutoffMs);
-        posterMap = pairVideoPosters(filtered, eligibleImages);
-      } catch {
-        posterMap = null;
-      }
-    }
-
-    const items = pageSlice.map((item) => ({
-      name: item.name,
-      kind: item.kind,
-      size: item.size,
-      modifiedAt: item.modifiedAt,
-      contentType: item.contentType,
-      ...(rawKind === 'video' ? { posterName: posterMap?.get(item.name) ?? null } : {}),
-    }));
 
     return res.status(200).json({
       success: true,
       data: {
+        serialNo,
         items,
         pagination: {
           page,
@@ -444,110 +380,9 @@ export const listMediaFiles = async (req, res, next) => {
           total,
           totalPages: total === 0 ? 0 : Math.ceil(total / limit),
         },
-        truncated: Boolean(listing.truncated),
+        truncated: false,
       },
     });
-  } catch (err) {
-    return next(err);
-  }
-};
-
-export const streamMediaFile = async (req, res, next) => {
-  try {
-    const deviceId = parsePositiveInt(req.params.deviceId);
-    if (!deviceId) {
-      return res.status(400).json({
-        success: false,
-        message: 'Invalid device ID.',
-      });
-    }
-
-    const { kind, name } = req.params;
-    if (!VALID_KINDS.has(kind)) {
-      return res.status(400).json({
-        success: false,
-        message: 'Path parameter "kind" must be "image" or "video".',
-      });
-    }
-
-    const nameCheck = isValidMediaFileName(name, kind);
-    if (!nameCheck.valid) {
-      return res.status(400).json({
-        success: false,
-        message: 'Invalid media file name.',
-      });
-    }
-
-    const isDownload = String(req.query.download || '') === '1';
-    if (isDownload && req.user.role === 'USER') {
-      return res.status(403).json({
-        success: false,
-        message: 'Download is not permitted for your account.',
-      });
-    }
-
-    if (!env.sftp.enabled) {
-      return res.status(503).json({
-        success: false,
-        message: 'Media service is not configured.',
-      });
-    }
-
-    const authorized = await resolveAuthorizedDevice(req.user, deviceId);
-    if (!authorized) {
-      return res.status(404).json({
-        success: false,
-        message: 'Device not found.',
-      });
-    }
-
-    const remotePath = resolveGalleryMediaPath({
-      basePath: env.sftp.basePath,
-      serialNo: authorized.device.serialNo,
-      kind,
-      name,
-      imageDir: env.sftp.imageDir,
-      videoDir: env.sftp.videoDir,
-    });
-
-    if (!remotePath) {
-      return res.status(400).json({
-        success: false,
-        message: 'Invalid media file name.',
-      });
-    }
-
-    const cutoffMs = authorized.cutoffMs;
-    const beforeStream =
-      cutoffMs === null
-        ? null
-        : (stats) => {
-            const mtimeMs = typeof stats?.mtime === 'number' ? stats.mtime * 1000 : 0;
-            if (mtimeMs < cutoffMs) {
-              return {
-                allowed: false,
-                status: 404,
-                code: 'MEDIA_NOT_FOUND',
-                message: 'Media file not found.',
-              };
-            }
-            return { allowed: true };
-          };
-
-    await streamSftpFile({
-      req,
-      res,
-      logTag: 'MediaGallery',
-      idLabel: 'deviceId',
-      resourceId: deviceId,
-      remotePath,
-      contentDisposition: buildContentDisposition(isDownload ? 'attachment' : 'inline', name),
-      cacheControl: 'private, max-age=86400',
-      enableConditionalCache: true,
-      beforeStream,
-      sftpConfig: env.sftp,
-    });
-    return undefined;
   } catch (err) {
     return next(err);
   }
